@@ -13,6 +13,7 @@ async function fixture() {
   const folder = await mkdtemp(join(tmpdir(), 'loom-profile-imports-')); folders.push(folder)
   const app = join(folder, 'release'), harness = join(folder, 'harness'), config = join(folder, 'private')
   for (const path of [join(app, 'node_modules'), join(harness, 'node_modules'), config]) await mkdir(path, { recursive: true, mode: 0o700 })
+  await writeFile(join(harness, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.1-rc.5' }))
   const module = '@deepseek-ai/nested-preset-probe'
   const installed = join(harness, 'node_modules', module); await mkdir(installed, { recursive: true })
   await writeFile(join(installed, 'package.json'), JSON.stringify({ name: module, main: 'index.js' }))

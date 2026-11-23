@@ -4,7 +4,9 @@ import type { CodexDaily } from './codex-daily.ts'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { key, latestReport, type Trigger, type Ticket } from '../core/index.ts'
+import { specialistRoster, specialistView } from '../worker-team.ts'
 import { KV } from '../kv.ts'
+import { FeishuMemberNames, readFeishuMembers } from '../sources/feishu-members.ts'
 import { feishuSettings } from '../sources/feishu.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import type { Store } from './store.ts'
@@ -32,6 +34,7 @@ interface Host {
   store: Store; sources: SourceRegistry; artifacts: Artifacts; quietDrafts: QuietDrafts; controls: TaskControls
   mail: FeishuMail; delegations: Delegations; meetings?: Meetings; health(): Record<string, Health>; configured(): boolean; deployment(): Deployment
   settings: Pick<Settings, 'save'>
+  workerRunning(ticket: Ticket): boolean
   progress: TaskProgress
   resultDelivery: ResultDelivery
   codexHistory: CodexHistory; codexDaily: CodexDaily
@@ -52,6 +55,7 @@ const mailView = (value: MailProposal): LoomMail => ({ token: value.token, ticke
 
 /** Projects the authenticated local owner's current Feishu scope and applies existing personal services. */
 export class LoomWorkspace {
+  private readonly memberNames = new FeishuMemberNames()
   constructor(private readonly host: Host) {}
   owner(): string {
     const { sources, store } = this.host, allowed = sources.policyPart('feishu')?.allowed ?? []
@@ -83,7 +87,7 @@ export class LoomWorkspace {
         has_more: z.boolean(), truncations: z.array(z.unknown()).optional() }).parse(await this.host.commands.lark(['im', '+chat-members-list', '--chat-id', chatId, '--member-types', 'user', '--page-all', '--page-limit', '0']))
       if (result.has_more || result.truncations?.length) throw new Error('Incomplete membership')
       return result.users.map(user => ({ id: user.member_id, name: user.name.slice(0, 100) }))
-    } catch { throw new LoomError(409, '群成员读取未完成，请核对机器人群权限后重试；未修改主人名单。') }
+    } catch { throw new LoomError(409, '群成员读取未完成，请核对机器人群权限后重试；未修改任务授权成员名单。') }
   }
   private task(id: string, owner: string): Ticket {
     const ticket = this.host.store.tickets.get(id)
@@ -110,6 +114,8 @@ export class LoomWorkspace {
   snapshot(): LoomSnapshot {
     const owner = this.operator(), { store, artifacts, quietDrafts, sources, controls } = this.host
     const config = feishuSettings(sources), settings = store.settings(), labels = store.get(KV.sources.labels('feishu')) ?? {}
+    const group = groupWorkspace(settings)
+    const nameScope = group && JSON.stringify([this.host.deployment().feishu?.appId, group.spaceId, group.chatId])
     const tickets = store.tickets.list().filter(ticket => artifacts.canReadContext(ticket, owner))
     const drafts = quietDrafts.list(owner)
     const values = [...tickets.map(ticket => artifacts.snapshot(ticket)), ...drafts.map(draft => artifacts.get(draft.id, owner))]
@@ -120,7 +126,10 @@ export class LoomWorkspace {
         const request = store.get(KV.feishu.assistant(trigger.id))
         const thread = trigger.threads[0] && store.threads.get(`${trigger.threads[0].source}:${trigger.threads[0].id}`)
         const taskIds = tickets.filter(ticket => ticket.origin.triggerIds.includes(trigger.id) || ticket.inputs.some(input => input.kind === 'trigger' && input.triggerId === trigger.id)).map(ticket => ticket.id)
-        return { id: trigger.id, ...groupWorkspace(settings) ? { actor: groupWorkspace(settings)!.masters.find(person => person.id === trigger.actor.id)?.name || trigger.actor.id, contextOnly: trigger.meta.groupContextOnly === true } : {},
+        const actorName = group && nameScope && trigger.source === 'feishu' && trigger.meta.chatId === group.chatId && !trigger.meta.direct
+          ? this.memberNames.lookup(nameScope, trigger.actor.id, async () => (await readFeishuMembers(group.chatId,
+            args => this.host.commands.withSignal(AbortSignal.timeout(10_000)).lark(args))).users) : undefined
+        return { id: trigger.id, ...group ? { actor: group.masters.find(person => person.id === trigger.actor.id)?.name || trigger.actor.id, actorName, contextOnly: trigger.meta.groupContextOnly === true } : {},
           text: trigger.source === 'codex-daily' ? `Codex 日报任务 · ${String(trigger.meta.date)}（来源快照限任务内读取）` : trigger.text, at: trigger.at, chat: trigger.source === 'codex-daily' ? '本机 Codex' : labels[String(trigger.meta.chatId)] ?? String(trigger.meta.chatId ?? ''),
           direct: trigger.meta.direct === true, action: request?.action, decision: decision?.kind,
           observed: decision?.audit?.would_accept === true, taskIds,
@@ -132,10 +141,13 @@ export class LoomWorkspace {
     events.sort((a, b) => b.at.localeCompare(a.at))
     const tasks: LoomTask[] = tickets.map(ticket => {
       const control = controls.view(ticket.id), report = latestReport(ticket)
-      return { id: ticket.id, title: ticket.title, description: ticket.mandate.scope, status: ticket.ended ? ticket.ended.outcome === 'completed' ? 'ended' : 'blocked'
+      const saved = store.get(KV.workerTeam.binding(ticket.id))
+      const origin = !saved && !ticket.ended ? store.triggers.get(ticket.origin.triggerId) : undefined
+      const specialist = specialistView(ticket, typeof origin?.meta.recordingId === 'string', saved, origin?.text)
+      return { ...(specialist ? { specialist } : {}), id: ticket.id, title: ticket.title, description: ticket.mandate.scope, status: ticket.ended ? ticket.ended.outcome === 'completed' ? 'ended' : 'blocked'
         : ticket.attention || report?.state === 'blocked' || report?.state === 'failed' ? 'blocked' : 'open',
         outcome: ticket.ended?.outcome, completed: ticket.ended?.outcome === 'completed', createdAt: Date.parse(ticket.createdAt), updatedAt: Date.parse(ticket.updatedAt),
-        ruleIds: ticket.mandate.basis.rules ?? [], executionState: report?.state === 'waiting' ? 'waiting' : ticket.assignments.at(-1)?.state === 'running' ? 'running' : 'queued',
+        ruleIds: ticket.mandate.basis.rules ?? [], executionState: this.host.workerRunning(ticket) ? 'running' : report?.state === 'waiting' ? 'waiting' : 'queued',
         summary: report?.summary ?? '', control: { mode: control.mode, revision: control.revision, pending: control.operations.length } }
     })
     const deliveries = store.keys(KV.feishu.assistant).flatMap(name => {
@@ -144,7 +156,7 @@ export class LoomWorkspace {
         ? [{ id: request.triggerId, action: request.action, status: request.status, at: request.at }] : []
     }).sort((a, b) => b.at.localeCompare(a.at)).slice(0, 30)
     const model = settings.executor.model
-    return { workspace: this.workspace(), at: new Date().toISOString(), paused: settings.paused, mode: settings.eval.mode, model: typeof model === 'string' ? model : model ? `${model.provider}/${model.model}` : '', tasks,
+    return { workerTeam: specialistRoster, workspace: this.workspace(), at: new Date().toISOString(), paused: settings.paused, mode: settings.eval.mode, model: typeof model === 'string' ? model : model ? `${model.provider}/${model.model}` : '', tasks,
       automation: { revision: store.blockRevision('eval'), maxWorkers: settings.executor.maxWorkers, timeoutSeconds: settings.eval.timeoutSeconds },
       delivery: this.deliverySetting(owner), resultDeliveries: this.deliveryReceipts(owner),
       artifacts: values.map(dto), drafts: drafts.map(draft => ({ id: draft.id, title: draft.title, status: draft.status, at: draft.at,
@@ -178,9 +190,9 @@ export class LoomWorkspace {
       let workspace
       if (input.mode === 'group') {
         const chat = feishuSettings(this.host.sources).chats.find(chat => chat.chatId === input.chatId)
-        if (!chat || !input.masters?.some(person => person.id === owner)) throw new LoomError(400, '请选择已授权的群，并保留管理者为主人。')
+        if (!chat || !input.masters?.some(person => person.id === owner)) throw new LoomError(400, '请选择已授权的群，并保留管理者为任务授权成员。')
         const members = await this.members(chat.chatId), ids = new Set(input.masters.map(person => person.id))
-        if (ids.size !== input.masters.length || input.masters.some(person => !members.some(member => member.id === person.id))) throw new LoomError(400, '主人必须是当前群成员，且不能重复。')
+        if (ids.size !== input.masters.length || input.masters.some(person => !members.some(member => member.id === person.id))) throw new LoomError(400, '任务授权成员必须是当前群成员，且不能重复。')
         workspace = GroupWorkspaceSchema.parse({ mode: 'group', operator: owner, chatId: chat.chatId, name: chat.name || chat.chatId,
           masters: members.filter(member => ids.has(member.id)), spaceId: old?.chatId === chat.chatId ? old.spaceId : randomUUID(),
           since: old?.chatId === chat.chatId ? old.since : new Date().toISOString() })
@@ -189,7 +201,7 @@ export class LoomWorkspace {
       const policy = store.settings().policy, part = { ...policy.sources.feishu! }
       if (workspace) part.workspace = workspace; else delete part.workspace
       const result = await this.host.settings.save('policy', { ...policy, sources: { ...policy.sources, feishu: part } }, input.revision, 'panel')
-      return { ...this.workspace(), restarting: result.restarting, message: workspace ? '群内共享模式已保存，仅选定主人可发起和控制任务；模式切换将重启调度会话。' : '个人模式已保存，群内共享记录不会自动转入个人任务。' }
+      return { ...this.workspace(), restarting: result.restarting, message: workspace ? '群内共享模式已保存，仅选定任务授权成员可发起和控制任务；模式切换将重启调度会话。' : '个人模式已保存，群内共享记录不会自动转入个人任务。' }
     }
     if (groupWorkspace(store.settings()) && (['sync', 'codex', 'mail', 'drafts', 'delivery'].includes(kind ?? '')
       || kind === 'delegations' && (subject === 'codex-options' || operation === 'run') || kind === 'tasks' && ['mail', 'delivery', 'report-file'].includes(operation ?? '')))

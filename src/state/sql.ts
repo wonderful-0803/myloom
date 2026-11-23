@@ -112,6 +112,7 @@ export class SqlTransaction implements StateTransaction {
         cancel: (kind, id) => this.track(this.jobs.cancel(kind, id)),
         list: <T>(count?: number) => this.track(this.jobs.list<T>(count)),
         hasClaims: () => this.track(this.jobs.hasClaims()),
+        hasForeground: kind => this.track(this.jobs.hasForeground(kind)),
         restore: job => this.track(this.jobs.restore(job)),
       },
       leases: {
@@ -292,6 +293,11 @@ export class SqlTransaction implements StateTransaction {
     cancel: async (kind: string, id: string): Promise<void> => { key(kind); key(id); await this.query('DELETE FROM loom_state_jobs WHERE tenant=$1 AND space=$2 AND kind=$3 AND key=$4', [...this.prefix, kind, id]) },
     list: async <T>(count?: number): Promise<Job<T>[]> => (await this.query('SELECT * FROM loom_state_jobs WHERE tenant=$1 AND space=$2 ORDER BY sequence LIMIT $3', [...this.prefix, limit(count)])).rows.map(row => this.job<T>(row)),
     hasClaims: async (): Promise<boolean> => number((await this.query('SELECT count(*) AS n FROM loom_state_claims WHERE tenant=$1 AND space=$2 AND expires>$3', [...this.prefix, await this.now()])).rows[0]!.n) > 0,
+    hasForeground: async (backgroundKind: string): Promise<boolean> => {
+      key(backgroundKind)
+      return !!(await this.query('SELECT 1 FROM loom_state_jobs WHERE tenant=$1 AND space=$2 AND kind<>$3 AND held IS NULL AND (due<=$4 OR claim_until>$4) LIMIT 1',
+        [...this.prefix, backgroundKind, await this.now()])).rows.length
+    },
     restore: async (job: Job): Promise<void> => {
       key(job.kind); key(job.key)
       for (const value of [job.generation, job.sequence]) if (!Number.isSafeInteger(value) || value < 1) throw new Error('Invalid restored job identity')

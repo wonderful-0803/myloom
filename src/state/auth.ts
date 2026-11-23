@@ -41,7 +41,7 @@ export class FeishuLogin implements LoginProvider {
   }
 }
 interface LoginState { kind: 'login'; browser: string; until: number; used: boolean; appId: string }
-interface BrowserSession { kind: 'session'; actor: string; tenantKey: string; appId: string; until: number; csrf: string; revoked: boolean }
+interface BrowserSession { kind: 'session'; unionId?: string; actor: string; tenantKey: string; appId: string; until: number; csrf: string; revoked: boolean }
 /** Missing/expired browser authentication, distinct from a logged-in user losing resource permissions. */
 export class LoginRequired extends AccessDenied {}
 const nonce = () => randomBytes(32).toString('base64url')
@@ -102,7 +102,7 @@ export class ProductSessions {
     await this.store.transaction(this.scope, async tx => {
       const config = await (this.membership || this.allowIdentity ? this.access.configuration(tx) : this.access.user(tx, user.openId))
       if (config.installation.tenantKey !== user.tenantKey || config.installation.appId !== appId || !Number.isFinite(user.expiresIn) || user.expiresIn < 1) throw new AccessDenied('Login installation or tenant mismatch')
-      await tx.put<BrowserSession>('auth-session', `session/${hash(token)}`, { kind: 'session', actor: user.openId, tenantKey: user.tenantKey, appId,
+      await tx.put<BrowserSession>('auth-session', `session/${hash(token)}`, { kind: 'session', actor: user.openId, tenantKey: user.tenantKey, appId, ...(user.unionId ? { unionId: user.unionId } : {}),
         until: await tx.now() + Math.min(3600, user.expiresIn) * 1000, csrf, revoked: false }, 0, { relation: user.openId, active: true })
     })
     return { token, csrf }
@@ -115,7 +115,7 @@ export class ProductSessions {
       const config = await (this.membership || this.allowIdentity ? this.access.configuration(tx) : this.access.user(tx, row.value.actor))
       if (config.installation.tenantKey !== row.value.tenantKey || config.installation.appId !== row.value.appId) throw new AccessDenied('Application identity changed')
       if (csrf !== undefined && (!validToken(csrf) || !timingSafeEqual(Buffer.from(csrf), Buffer.from(row.value.csrf)))) throw new AccessDenied('Request verification failed')
-      return { actor: row.value.actor, tenantKey: row.value.tenantKey, csrf: row.value.csrf, until: row.value.until }
+      return { ...(row.value.unionId ? { unionId: row.value.unionId } : {}), actor: row.value.actor, tenantKey: row.value.tenantKey, csrf: row.value.csrf, until: row.value.until }
     })
     if (enforceMembership) await this.membership?.(result.actor)
     return result

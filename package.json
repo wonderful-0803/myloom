@@ -84,8 +84,12 @@
     "docs/WORKER_CAPABILITIES.md",
     "scripts/smoke-runner-local.mjs",
     "scripts/company-groups-server.mjs",
+    "scripts/company-employee-runtime.mjs",
     "scripts/smoke-company-groups.mjs",
     "scripts/fixtures/group-bot.mjs",
+    "scripts/fixtures/employee-bot.mjs",
+    "scripts/fixtures/employee-onboarding.mjs",
+    "scripts/fixtures/employee-provider.mjs",
     "docs/MULTI_GROUP.md",
     "scripts/company-lan-gateway.mjs",
     "examples/loom-lan-gateway.service"
@@ -125,6 +129,9 @@
     "build": "tsdown",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "experiment:context-opportunity": "node --experimental-transform-types scripts/replay-context-opportunity.mjs",
+    "experiment:context-opportunity:pg": "node scripts/replay-context-postgres.mjs",
+    "experiment:context-task:pg": "node scripts/replay-context-task-postgres.mjs",
     "test:state": "vitest run tests/state-contract",
     "state:inventory": "node --experimental-strip-types scripts/state-inventory.mjs",
     "check": "pnpm typecheck && pnpm test && pnpm build",
@@ -142,7 +149,10 @@
     "runner:connect": "node scripts/runner-connect.mjs",
     "runner:smoke": "node scripts/smoke-runner-local.mjs",
     "company:groups": "node scripts/company-groups-server.mjs",
-    "company:groups:smoke": "node scripts/smoke-company-groups.mjs"
+    "company:groups:smoke": "node scripts/smoke-company-groups.mjs",
+    "experiment:context-task:live:pg": "node scripts/replay-context-task-live-postgres.mjs",
+    "experiment:dsh-rc3:live:pg": "node scripts/replay-dsh-rc3-live-postgres.mjs",
+    "experiment:context-opportunity:rc3:live:pg": "node scripts/replay-dsh-rc3-live-postgres.mjs --context-opportunity"
   },
   "engines": {
     "node": "^22.19.0 || >=24.0.0",

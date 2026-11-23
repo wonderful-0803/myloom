@@ -16,14 +16,14 @@ import { hash } from './hash.ts'
 const exec = promisify(execFile)
 /** Uses an independently verified strict-bot executable; no user profile fallback or automatic permission escalation. */
 export class CliFeishuWire implements FeishuWire {
-  constructor(private bot: FeishuBot, private environment: Record<string, string> = {}) {}
+  constructor(private bot: FeishuBot, private environment: NodeJS.ProcessEnv = process.env) {}
   private async raw(args: string[], signal: AbortSignal, cwd?: string): Promise<string> {
     signal.throwIfAborted()
     const [program, ...argv] = commandArgv(this.bot.cli, args)
     let stdout: string
     try {
       const result = await exec(program!, argv, { signal, cwd, timeout: 60_000, maxBuffer: 4_000_000, windowsHide: true,
-        env: { ...process.env, ...this.environment, LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1', LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' } })
+        env: { ...this.environment, LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1', LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' } })
       stdout = result.stdout
     } catch { throw new Error('Feishu CLI request failed; check the service connection and scopes') }
     return stdout
@@ -62,7 +62,7 @@ export class CliFeishuWire implements FeishuWire {
     signal.throwIfAborted()
     const [program, ...argv] = commandArgv(this.bot.cli, ['event', 'consume', 'im.message.receive_v1', '--as', 'bot', '--timeout', '60s'])
     const child = spawn(program!, argv, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
-      env: { ...process.env, ...this.environment, LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1', LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' } })
+      env: { ...this.environment, LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1', LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' } })
     let ready = false, stderr = '', error: Error | undefined
     const exit = new Promise<number | null>(resolve => { child.once('error', () => { error = new Error('Feishu consumer could not start'); resolve(null) }); child.once('close', resolve) })
     let resolveReady!: () => void, rejectReady!: (error: Error) => void

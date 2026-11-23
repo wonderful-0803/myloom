@@ -1,3 +1,4 @@
+import { harnessVersion } from './company-profile-modules.mjs'
 /** Actual pinned rc.3 attachment codec/store, rooted in an explicitly selected persistent home. */
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
@@ -7,8 +8,7 @@ import { tmpdir } from 'node:os'
 import assert from 'node:assert/strict'
 export async function attachmentIO(harnessRoot, home) {
   if (!isAbsolute(harnessRoot ?? '') || !isAbsolute(home ?? '')) throw new Error('Explicit attachment Harness root and persistent home required')
-  const manifest = JSON.parse(await readFile(join(harnessRoot, 'package.json'), 'utf8'))
-  if (manifest.name !== '@deepseek-ai/dsh' || manifest.version !== '0.2.1-rc.3') throw new Error('Native attachments require pinned rc.3 codecs')
+  await harnessVersion(harnessRoot)
   await mkdir(home, { recursive: true, mode: 0o700 })
   const info = await lstat(home)
   if (!info.isDirectory() || info.isSymbolicLink() || info.mode & 0o077 || await realpath(home) !== resolve(home)) throw new Error('Attachment home must be a private canonical directory')

@@ -3,6 +3,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import type { LoomCodexSessions, LoomDelegation, LoomSnapshot } from '../../../../src/app/loom-types';
 import { api, enc, message, modeName, ruleName, when } from './api';
 import { useWorkspace } from './context';
+import { GroupModeHelp } from './UsageGuide';
 import { Empty, Panel, Pill, Sheet, Switch } from './ui';
 
 type Mode = LoomSnapshot['mode'];
@@ -25,7 +26,7 @@ function Automation() {
   const { data, locked, run } = useWorkspace();
   const [pick, setPick] = useState<Mode | null>(null);
   const mode = pick ?? data.mode;
-  return <Panel title="自主处理" note="识别到你的需求后，按启用的基础规则决定是否开工">
+  return <Panel><div className="lv-mode-label"><h2>自主处理</h2>{data.workspace?.mode === 'group' && <GroupModeHelp />}</div>
     <div className="lv-seg is-wide" role="radiogroup" aria-label="基础规则处理模式">
       {(['auto', 'observe', 'off'] as Mode[]).map(value =>
         <button type="button" role="radio" key={value} aria-checked={mode === value} disabled={locked} onClick={() => setPick(value === data.mode ? null : value)}>{modeName[value]}</button>)}
@@ -121,7 +122,7 @@ function DelegationForm({ item, onClose }: { item?: LoomDelegation; onClose: () 
     setConsent(false); setKeywords('');
     const { codex: _old, meeting: _meeting, ...rest } = form;
     setForm(kind === 'codex' ? { ...rest, chatIds: [], keywords: [], codex: { projects: [], sessions: [], time: '18:00', timezone: 'Asia/Shanghai', delivery: 'none' } }
-      : { ...rest, ...(kind === 'meeting' ? { meeting: { audio: 'confirm', provider: data.recordings?.provider ?? 'bailian' }, title: form.title || '群录音会议纪要', description: form.description || '主人上传录音时在原线程询问；确认后使用已配置的 ASR 转写并整理纪要，报告发回原线程。' } : {}), chatIds: chats.slice(0, 1).map(chat => chat.chatId), keywords: [] });
+      : { ...rest, ...(kind === 'meeting' ? { meeting: { audio: 'confirm', provider: data.recordings?.provider ?? 'bailian' }, title: form.title || '群录音会议纪要', description: form.description || '任务授权成员上传录音时在原线程询问；确认后使用已配置的 ASR 转写并整理纪要，报告发回原线程。' } : {}), chatIds: chats.slice(0, 1).map(chat => chat.chatId), keywords: [] });
   };
   return <Sheet kind="dialog" title={item ? '编辑委托' : '新建委托'} onClose={() => { if (!busy) onClose(); }}
     actions={<><button type="button" className="lv-btn" disabled={busy} onClick={onClose}>取消</button><span className="lv-grow" />
@@ -142,11 +143,11 @@ function DelegationForm({ item, onClose }: { item?: LoomDelegation; onClose: () 
         </fieldset>
         {!form.meeting && <label className="lv-field"><span>触发关键词（选填）</span><input className="lv-input" maxLength={500} value={keywords} placeholder="工作记录，日报" onChange={event => setKeywords(event.target.value)} /><small>出现任意一个就进入评估；留空则按目标判断</small></label>}
         {form.meeting && <>
-          <p className="lv-note">仅录音：在原线程询问一次；主人回复“需要”才创建任务并转写。回复“取消”可终止；确认 24 小时有效。单份上限 80 MB / 2 小时，本群 24 小时最多 6 份。匿名说话人编号不代表真实身份。</p>
+          <p className="lv-note">仅录音：在原线程询问一次；任务授权成员回复“需要”才创建任务并转写。回复“取消”可终止；确认 24 小时有效。单份上限 80 MB / 2 小时，本群 24 小时最多 6 份。匿名说话人编号不代表真实身份。</p>
           <p className="lv-fine">转写服务：{data.recordings?.provider === 'local' ? '本机 SenseVoice' : `百炼 ${data.recordings?.model || 'qwen-audio-3.1-asr-flash-filetrans'}`}</p>
           {!data.recordings?.available && <p className="lv-note">本机转写组件尚未就绪，当前无法转写录音。</p>}
           <label className="lv-check is-consent"><input type="checkbox" required checked={consent} onChange={event => setConsent(event.target.checked)} />
-            <span>授权在所选群询问主人，确认后{data.recordings?.provider === 'local' ? '本机转写' : '提交录音至百炼转写'}并交付原线程<small>本机临时音频处理后删除；{data.recordings?.provider !== 'local' ? '试点使用百炼私有临时上传空间，服务端临时文件按其 48 小时有效期管理。' : ''}转写文字保存在服务器，并交给当前模型整理纪要。暂停委托或撤销主人权限会阻止后续处理及交付；已提交的云端任务可能继续计算。</small></span></label>
+            <span>授权在所选群询问任务授权成员，确认后{data.recordings?.provider === 'local' ? '本机转写' : '提交录音至百炼转写'}并交付原线程<small>本机临时音频处理后删除；{data.recordings?.provider !== 'local' ? '试点使用百炼私有临时上传空间，服务端临时文件按其 48 小时有效期管理。' : ''}转写文字保存在服务器，并交给当前模型整理纪要。暂停委托或撤销任务授权成员权限会阻止后续处理及交付；已提交的云端任务可能继续计算。</small></span></label>
         </>}
       </>}
       <div className="lv-grid2">
@@ -159,9 +160,9 @@ function DelegationForm({ item, onClose }: { item?: LoomDelegation; onClose: () 
   </Sheet>;
 }
 
-export function Delegations() {
+export function Delegations({ create = false }: { create?: boolean } = {}) {
   const { data, locked, run, go, openTask } = useWorkspace();
-  const [editing, setEditing] = useState<LoomDelegation | 'new' | null>(null);
+  const [editing, setEditing] = useState<LoomDelegation | 'new' | null>(create ? 'new' : null);
   const toggle = (item: LoomDelegation) => run(async () => (await api<{ message: string }>('/delegations/' + enc(item.id), 'PATCH', { enabled: !item.enabled, revision: data.policyRevision })).message);
   const runNow = (item: LoomDelegation) => run(async () => (await api<{ message: string }>(`/delegations/${enc(item.id)}/run`, 'POST', { revision: data.policyRevision })).message);
   return <div className="lv-split is-wide-left">

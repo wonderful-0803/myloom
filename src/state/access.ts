@@ -28,6 +28,11 @@ export class AccessDenied extends Error {}
 /** Rebuilds the real SourceRegistry and Policy from the transaction's current persisted settings. */
 export class ProductAccess {
   taskGuard?: (tx: StateTransaction, actor: string, ticket: Ticket) => Promise<void>
+  direct?: { chatId: string; actor: string }
+  async directGrant(tx: StateTransaction) {
+    if (!this.direct) return
+    return (await tx.get<{ enabled: boolean; since: string }>('personal-memory', 'direct-approval'))?.value
+  }
   private readonly configurations = new WeakMap<StateTransaction, Promise<Awaited<ReturnType<ProductAccess['loadConfiguration']>>>>()
   constructor(readonly installationId: string) { if (!installationId.trim()) throw new Error('Installation ID required') }
   configuration(tx: StateTransaction) {
@@ -58,6 +63,7 @@ export class ProductAccess {
     const permitted = config.group ? groupMaster(config.group, actor)
       : actor === config.installation.operator && config.settings.policy.sources.feishu?.allowed.some(value => value.id === actor)
     if (!permitted || operator && actor !== config.installation.operator) throw new AccessDenied('Current user is not authorized')
+    if (this.direct && !(await this.directGrant(tx))?.enabled) throw new AccessDenied('Personal Feishu authorization was revoked')
     return config
   }
   async source(tx: StateTransaction, actor: string, trigger: Trigger): Promise<void> {
@@ -65,6 +71,8 @@ export class ProductAccess {
     if (trigger.source !== 'feishu' || !config.registry.scope({ source: trigger.source, meta: trigger.meta }).listened
       || (config.group ? !inGroup(trigger, config.group) || Date.parse(trigger.at) < Date.parse(config.group.since) : !!trigger.meta.loomSpace))
       throw new AccessDenied('Source is outside the current authorized workspace')
+    if (this.direct && (trigger.meta.direct !== true || trigger.meta.chatId !== this.direct.chatId || trigger.actor.id !== this.direct.actor))
+      throw new AccessDenied('Private chat identity changed')
   }
   /** Follow only links supplied by the Feishu transport, within the same conversation and workspace. */
   async referencedSources(tx: StateTransaction, actor: string, triggers: readonly Trigger[]): Promise<Trigger[]> {

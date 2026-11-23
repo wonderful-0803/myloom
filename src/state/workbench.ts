@@ -27,7 +27,7 @@ export const WORKBENCH_BOT_CAPABILITIES: readonly WorkbenchBotCapability[] = [
     scopes: ['im:chat:read', 'im:message:readonly', 'im:message.group_msg', 'im:message.group_at_msg:readonly', 'im:message.p2p_msg:readonly', 'im:message:send_as_bot', 'im:message:update'], events: ['im.message.receive_v1'], status: 'required' },
   { id: 'attachments', name: '读取消息附件并发送报告文件', required: true,
     scopes: ['im:resource'], events: [], status: 'required' },
-  { id: 'group-members', name: '核验群成员与主人名单', required: true,
+  { id: 'group-members', name: '核验群成员与任务授权成员名单', required: true,
     scopes: ['im:chat.members:read'], events: [], status: 'required' },
   { id: 'documents', name: '资料查阅连接器', required: false,
     scopes: ['drive:drive:readonly', 'drive:drive.metadata:readonly'], events: [], status: 'optional' },
@@ -101,7 +101,7 @@ export interface WorkbenchHttpControl {
   quickCreate(actor: string): Promise<{ consoleUrl: string; manifest: Record<string, unknown>; message: string }>
 }
 
-const Credentials = z.object({
+export const WorkbenchCredentials = z.object({
   appId: z.string().regex(/^cli_[a-zA-Z0-9]+$/),
   appSecret: z.string().min(8).max(512),
   optionalScopes: z.array(z.string().regex(/^[a-z][a-z0-9_.:-]{2,127}$/)).max(100).default([]),
@@ -155,7 +155,7 @@ export class WorkbenchBotService implements WorkbenchHttpControl {
   }
 
   async verify(actor: string, raw: unknown): Promise<WorkbenchBotVerification> {
-    const input = Credentials.parse(raw)
+    const input = WorkbenchCredentials.parse(raw)
     const config = await this.options.store.transaction(this.options.scope, tx => this.options.access.configuration(tx))
     // Read the authenticated identity first, even though verification is a side-effect-free probe.
     if (!/^ou_[a-zA-Z0-9]+$/.test(actor)) throw new AccessDenied('Invalid Feishu Workbench identity')
@@ -168,17 +168,18 @@ export class WorkbenchBotService implements WorkbenchHttpControl {
     const botResponse = await this.request('https://open.feishu.cn/open-apis/bot/v3/info', {
       method: 'GET', redirect: 'error', signal: AbortSignal.timeout(15_000), headers: { authorization: `Bearer ${token.data.tenant_access_token}` },
     })
-    const bot = z.object({ code: z.literal(0), data: z.object({ open_id: z.string().min(1), app_name: z.string().min(1).max(100).optional() }).passthrough() }).safeParse(await botResponse.json())
+    const identity = z.object({ open_id: z.string().min(1), app_name: z.string().min(1).max(100).optional() })
+    const bot = z.union([z.object({ code: z.literal(0), bot: identity }).transform(value => value.bot), z.object({ code: z.literal(0), data: identity }).transform(value => value.data)]).safeParse(await botResponse.json())
     if (!botResponse.status.toString().startsWith('2') || !bot.success) throw new AccessDenied('飞书机器人身份读取失败，请检查应用已启用机器人能力。')
     const scopes = requiredScopes(), events = requiredEvents(), grantedScopes = token.data.scope === undefined ? [] : Array.isArray(token.data.scope) ? token.data.scope : token.data.scope.split(/\s+/).filter(Boolean)
     const missingScopes = [...new Set([...scopes, ...input.optionalScopes])].filter(scope => !grantedScopes.includes(scope))
-    return { appId: input.appId, botId: bot.data.data.open_id, name: bot.data.data.app_name ?? '飞书机器人', tenantKey: config.installation.tenantKey,
+    return { appId: input.appId, botId: bot.data.open_id, name: bot.data.app_name ?? '飞书机器人', tenantKey: config.installation.tenantKey,
       token: 'ok', bot: 'ok', requiredScopes: scopes, requiredEvents: events,
       missingScopes, permissionCheck: token.data.scope === undefined ? 'platform-required' : 'scope-list', grantedScopes, checkedAt: new Date().toISOString() }
   }
 
   async bind(actor: string, raw: unknown) {
-    const input = Credentials.parse(raw), config = await this.options.store.transaction(this.options.scope, tx => this.options.access.user(tx, actor, true))
+    const input = WorkbenchCredentials.parse(raw), config = await this.options.store.transaction(this.options.scope, tx => this.options.access.user(tx, actor, true))
     const verification = await this.verify(actor, input)
     if (verification.tenantKey !== config.installation.tenantKey) throw new AccessDenied('机器人必须属于当前飞书租户。')
     await this.saveSecret(verification.appId, input.appSecret)

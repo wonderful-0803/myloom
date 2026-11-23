@@ -7,10 +7,11 @@ import { DelegationInput } from '../app/delegations.ts'
 import type { LoomArtifact, LoomDelegation, LoomProgress, LoomSnapshot, LoomTask } from '../app/loom-types.ts'
 import { RuleSchema, SettingsSchema, policyVersion, settingsPolicy, policyEffects } from '../policy.ts'
 import type { Rule, Settings } from '../policy.ts'
+import { FeishuMemberNames, readFeishuMembers } from '../sources/feishu-members.ts'
 import { feishuSettings, feishuKind } from '../sources/feishu.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { changeControl } from './controls.ts'
-import { GroupMasterSchema, GroupWorkspaceSchema } from '../group-mode.ts'
+import { groupWorkspace, GroupMasterSchema, GroupWorkspaceSchema } from '../group-mode.ts'
 import type { FeishuWire } from './feishu.ts'
 import { asrInfo } from '../audio.ts'
 import { projectTaskProgress } from '../app/task-progress.ts'
@@ -23,30 +24,57 @@ import type { DurableResults } from './results.ts'
 import type { DurableMeetings } from './meetings.ts'
 import { control } from './controls.ts'
 import { hash } from './hash.ts'
+import { KV } from '../kv.ts'
+import { specialistRoster, specialistView, type SpecialistBinding } from '../worker-team.ts'
 import { StateConflict } from './ports.ts'
 import { Reconciliation, reconcileOutcome } from './recovery.ts'
 import type { StateScope, StateStore, StateTransaction } from './ports.ts'
 import type { FeishuSignal } from './signals.ts'
 
-export interface ProductOptions { store: StateStore; scope: StateScope; access: ProductAccess; runtime: AsyncTaskRuntime; artifacts: DurableArtifacts; results?: DurableResults; meetings?: DurableMeetings; wire?: FeishuWire; health?(): { id: string; state: string }[]; recover?(ticketId: string): Promise<void> }
+export interface ProductOptions { workerTeam?: boolean; store: StateStore; scope: StateScope; access: ProductAccess; runtime: AsyncTaskRuntime; artifacts: DurableArtifacts; results?: DurableResults; meetings?: DurableMeetings; wire?: FeishuWire; health?(): { id: string; state: string }[]; recover?(ticketId: string): Promise<void> }
 const rev = z.number().int().nonnegative()
 /** Product boundary with explicit authenticated actor, bounded reads and atomic versioned writes. */
 export class StateProduct {
+  private readonly memberNames = new FeishuMemberNames()
   constructor(readonly options: ProductOptions) {}
   private tx<T>(work: (tx: StateTransaction) => Promise<T>) { return this.options.store.transaction(this.options.scope, work) }
   async snapshot(actor: string, after = ''): Promise<LoomSnapshot & { next?: string }> {
     const { access, runtime } = this.options
-    return this.tx(async tx => {
+    const snapshot = await this.tx<LoomSnapshot & { next?: string }>(async tx => {
       const config = await access.user(tx, actor), settings = config.settings, source = feishuSettings(config.registry)
       const before = after ? z.object({ at: z.string().max(40), id: z.string().min(1).max(2048) }).strict().parse(JSON.parse(Buffer.from(after, 'base64url').toString('utf8'))) : undefined
       const held = new Set((await tx.jobs.list(1000)).filter(job => job.held).map(job => (job.value as { ticketId?: string }).ticketId))
       const rows = await tx.scan<Ticket>('ticket', { recent: true, before, limit: 100 }), tasks: LoomTask[] = [], artifacts: LoomArtifact[] = []
-      for (const row of rows) {
+      // Include active assignments even when their ticket predates the first history page.
+      const visibleRows = new Map(rows.map(row => [row.id, row]))
+      if (this.options.workerTeam && !before && rows.length === 100) {
+        let cursor: string | undefined
+        do {
+          const active = await tx.scan<Ticket>('ticket', { active: true, after: cursor, limit: 100 })
+          for (const row of active) if (!row.value.ended) visibleRows.set(row.id, row)
+          cursor = active.length === 100 ? active.at(-1)!.id : undefined
+        } while (cursor)
+      }
+      const now = await tx.now()
+      for (const row of visibleRows.values()) {
         try { await access.ticket(tx, actor, row.id) } catch (error) { if (error instanceof AccessDenied) continue; throw error }
         const ticket = row.value, state = (await control(tx, ticket.id)).value, assignment = ticket.assignments.at(-1), report = latestReport(ticket)
-        tasks.push({ id: ticket.id, title: ticket.title, description: ticket.mandate.scope, status: ticket.ended ? 'ended' : (held.has(ticket.id) || ['failed', 'blocked'].includes(report?.state ?? '')) ? 'blocked' : 'open',
+        let specialist: LoomTask['specialist']
+        let executionState: LoomTask['executionState'] = held.has(ticket.id) ? 'waiting' : assignment?.state === 'running' ? report?.state === 'waiting' ? 'waiting' : 'running' : 'queued'
+        if (this.options.workerTeam) {
+          const saved = (await tx.get<SpecialistBinding>('kv', KV.workerTeam.binding(ticket.id)))?.value
+          if (saved || !ticket.ended) {
+            const origin = saved ? undefined : (await tx.get<Trigger>('trigger', ticket.origin.triggerId))?.value
+            specialist = specialistView(ticket, typeof origin?.meta.recordingId === 'string', saved, origin?.text)
+            if (!ticket.ended && !held.has(ticket.id)) {
+              const lease = saved && await tx.leases.current('worker-' + ticket.id)
+              executionState = lease && lease.until > now ? 'running' : report?.state === 'waiting' ? 'waiting' : 'queued'
+            }
+          }
+        }
+        tasks.push({ ...(specialist ? { specialist } : {}), id: ticket.id, title: ticket.title, description: ticket.mandate.scope, status: ticket.ended ? 'ended' : (held.has(ticket.id) || ['failed', 'blocked'].includes(report?.state ?? '')) ? 'blocked' : 'open',
           ...(ticket.ended ? { outcome: ticket.ended.outcome } : {}), createdAt: Date.parse(ticket.createdAt), updatedAt: Date.parse(report?.at ?? ticket.createdAt), summary: report?.summary ?? '',
-          completed: !!ticket.ended && ticket.ended.outcome === 'completed', executionState: held.has(ticket.id) ? 'waiting' : assignment?.state === 'running' ? report?.state === 'waiting' ? 'waiting' : 'running' : 'queued',
+          completed: !!ticket.ended && ticket.ended.outcome === 'completed', executionState,
           ruleIds: ticket.mandate.basis.rules ?? [], control: { mode: state.mode, revision: state.revision, pending: state.operations.length } })
         const head = (await tx.get<number>('artifact-head', ticket.id))?.value
         if (head) {
@@ -92,10 +120,20 @@ export class StateProduct {
         connection: { appId: config.installation.appId, name: config.installation.name, cardsEnabled: source.cardsEnabled, draftsEnabled: source.draftsEnabled,
           mailProvider: config.group ? 'unavailable-in-group' : 'configured-by-owner', chats: source.chats.map(chat => ({ ...chat, name: chat.name ?? chat.chatId })),
           health: [{ id: 'runtime', state: runtime.health.get()?.state ?? 'starting' }, { id: 'jobs', state: runtime.jobsHealth.get()?.state ?? 'starting' }, ...this.options.health?.() ?? []] },
-        tasks, artifacts, drafts: [], events, policyRevision: config.row.value.revision,
+        ...(this.options.workerTeam ? { workerTeam: specialistRoster } : {}), tasks, artifacts, drafts: [], events, policyRevision: config.row.value.revision,
         delegations: this.delegations(settings, actor, tasks), rules: settings.policy.rules.filter(rule => !rule.delegation).map(rule => ({ id: rule.id, name: rule.name, enabled: rule.enabled, text: rule.instruction })),
         deliveries: [], ...(this.options.meetings && config.group ? { recordings: await this.options.meetings.list(tx, actor) } : {}), ...(rows.length === 100 ? { next: Buffer.from(JSON.stringify({ at: rows.at(-1)!.at, id: rows.at(-1)!.id })).toString('base64url') } : {}) }
     })
+    const group = snapshot.workspace?.group, wire = this.options.wire
+    if (group && wire) {
+      const scope = JSON.stringify([snapshot.connection.appId, this.options.scope.spaceId, group.chatId])
+      const members = async () => (await readFeishuMembers(group.chatId, args => wire.lark(args, AbortSignal.timeout(10_000)))).users
+      for (const event of snapshot.events) {
+        if (event.chat === group.chatId && !event.direct && event.actor)
+          event.actorName = this.memberNames.lookup(scope, event.actor, members) ?? group.masters.find(person => person.id === event.actor)?.name
+      }
+    }
+    return snapshot
   }
   private artifactDto(manifest: ArtifactManifest, body: string): LoomArtifact {
     return { subject: manifest.subject, kind: manifest.kind, title: manifest.title, version: manifest.version, body, hash: manifest.body.sha256,
@@ -136,6 +174,12 @@ export class StateProduct {
     const record: SettingsRecord = { revision: expected + 1, settings: SettingsSchema.parse(settings), at: new Date(await tx.now()).toISOString(), actor }
     await tx.put('settings', 'current', record, current.revision)
     await tx.put('settings', `version/${String(record.revision).padStart(12, '0')}`, record, 0)
+    const updatedGroup = groupWorkspace(record.settings)
+    for (const member of config.group?.masters ?? []) {
+      if (updatedGroup?.masters.some(person => person.id === member.id)) continue
+      const key = 'memory-revoked/' + member.id, row = await tx.get('personal-memory', key)
+      await tx.put('personal-memory', key, record.at, row?.revision ?? 0)
+    }
     await tx.put('audit', `settings/${randomUUID()}`, { actor, at: record.at, revision: record.revision, from: policyVersion(config.settings), to: policyVersion(settings) }, 0)
     const registry = new SourceRegistry(() => record.settings); registry.register(feishuKind)
     const policy = settingsPolicy(record.settings, registry), active = await tx.scan<Ticket>('ticket', { active: true, limit: 1000 })
@@ -189,8 +233,8 @@ export class StateProduct {
   private async members(actor: string, chatId: string) {
     const before = await this.tx(tx => this.options.access.user(tx, actor, true))
     if (!before.group || before.group.chatId !== chatId || !this.options.wire) throw new AccessDenied('Only current installed group membership is available')
-    const result = z.object({ users: z.array(z.object({ member_id: z.string().regex(/^ou_[A-Za-z0-9]+$/), name: z.string().max(100).optional() })).max(10_000), has_more: z.literal(false), truncations: z.array(z.unknown()).max(0).optional() }).parse(
-      await this.options.wire.lark(['im', '+chat-members-list', '--chat-id', chatId, '--member-types', 'user', '--page-all', '--page-limit', '0'], AbortSignal.timeout(60_000)))
+    const result = await readFeishuMembers(chatId, args => this.options.wire!.lark(args, AbortSignal.timeout(60_000)))
+    if (!result.complete) throw new StateConflict('群成员列表不完整，请稍后重新核验。')
     await this.tx(async tx => { const current = await this.options.access.user(tx, actor, true); if (current.row.value.revision !== before.row.value.revision) throw new StateConflict('Workspace changed while verifying membership') })
     return result.users.map(user => ({ id: user.member_id, name: user.name }))
   }

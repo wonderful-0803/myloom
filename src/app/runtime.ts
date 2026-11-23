@@ -264,7 +264,7 @@ export class Runtime extends Service implements SourceHost {
         const history = await ctx.sessionController.inspect(workerSessionId(id) as SessionId, signal)
         return history.events.slice(history.inheritedEventCount ?? 0)
       } })
-      this.loom = new LoomWorkspace({ store, controls, sources, artifacts, quietDrafts, mail: this.feishuAssistant.mail,
+      this.loom = new LoomWorkspace({ workerRunning: ticket => this.executor.running(ticket), store, controls, sources, artifacts, quietDrafts, mail: this.feishuAssistant.mail,
         meetings: this.meetings, delegations: this.delegations, settings: this.settings, progress: this.progress, resultDelivery: this.resultDelivery, codexHistory: this.codexHistory, codexDaily: this.codexDaily, deviceSync: this.deviceSync, feishuSync: this.feishuSync,
         commands, health: () => this.health, configured: () => setup.configured(), deployment: () => setup.deployment, syncPort: () => ctx.webServer.port })
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },

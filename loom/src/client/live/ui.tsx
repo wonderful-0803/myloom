@@ -3,8 +3,8 @@ import { createPortal } from 'react-dom';
 import type { Tone } from './api';
 
 /** Side drawer (details) or centred dialog (forms, confirmations), with focus trap and Escape to close. */
-export function Sheet({ title, eyebrow, kind = 'drawer', onClose, actions, children }: {
-  title: string; eyebrow?: React.ReactNode; kind?: 'drawer' | 'dialog'; onClose: () => void; actions?: React.ReactNode; children: React.ReactNode;
+export function Sheet({ title, eyebrow, kind = 'drawer', className = '', onClose, actions, children }: {
+  title: string; eyebrow?: React.ReactNode; kind?: 'drawer' | 'dialog'; className?: string; onClose: () => void; actions?: React.ReactNode; children: React.ReactNode;
 }) {
   const ref = useRef<HTMLDivElement>(null), close = useRef(onClose), titleId = useId();
   close.current = onClose;
@@ -19,6 +19,7 @@ export function Sheet({ title, eyebrow, kind = 'drawer', onClose, actions, child
         .filter(node => node.getClientRects().length > 0);
       if (!nodes.length) { event.preventDefault(); return; }
       const first = nodes[0], last = nodes[nodes.length - 1];
+      if (!ref.current?.contains(document.activeElement)) { event.preventDefault(); (event.shiftKey ? last : first).focus(); return; }
       if (event.shiftKey && (document.activeElement === first || document.activeElement === ref.current)) { event.preventDefault(); last.focus(); }
       else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
     };
@@ -27,7 +28,7 @@ export function Sheet({ title, eyebrow, kind = 'drawer', onClose, actions, child
   }, []);
   return createPortal(
     <div className={'lv-scrim is-' + kind} onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}>
-      <div ref={ref} className={'lv-sheet is-' + kind} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1}>
+      <div ref={ref} className={'lv-sheet is-' + kind + (className ? ' ' + className : '')} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1}>
         <header className="lv-sheet-head">
           <div>{eyebrow && <span className="lv-eyebrow">{eyebrow}</span>}<h2 id={titleId}>{title}</h2></div>
           <button type="button" className="lv-icon-btn" aria-label="关闭" onClick={onClose}>

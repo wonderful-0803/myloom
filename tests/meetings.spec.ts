@@ -83,6 +83,7 @@ it('reopens persisted recording tasks only after resolving bot identity and expo
 it('accepts another saved master’s exact-thread consent, reads the full transcript, and publishes an ordinary versioned report with audio evidence',async()=>{
  const {ticket,sessionId}=await confirm()
  await expect(h.runTool(sessionId,'orchestrator_report',{state:'ready',summary:'假装听过录音'})).rejects.toThrow('先完成')
+ expect((await h.api('GET','loom')).body.tasks).toEqual(expect.arrayContaining([expect.objectContaining({id:ticket.id,specialist:{id:'meeting',label:'转录与会议纪要',assigned:true}})]))
  const result=await h.runTool(sessionId,'orchestrator_transcribe_recording',{})
  expect(result).toMatchObject({resource:`ticket/${ticket.id}/recording-transcript`,duration_seconds:10})
  expect(readdirSync(h.directory).filter(n=>n.startsWith('recording-'))).toEqual([])

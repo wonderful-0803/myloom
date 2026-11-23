@@ -1,6 +1,6 @@
 # dsh-superagent
 
-当前 AI 盒子个人试点的局域网工作台：`http://192.168.0.158:3084/orchestrator/loom/`，同网段免登录访问；独立网关、权限边界及维护见 [部署记录](docs/SERVER_DEPLOYMENT.md)。
+公司内网用户可从飞书打开企业配置的 HTTPS 工作台，用自己的飞书身份绑定机器人并接入工作群。具体入口和权限见[员工首次接入指南](docs/EMPLOYEE_ONBOARDING.md)。
 
 > **Research prototype for reference only, not an official DeepSeek product.** This code grew out of our team's day-to-day development work, with much of the engineering done by coding agents. Treat it as research code, not production-ready software. It may still contain bugs, and its coding style and engineering practices may be inconsistent. Review and adapt it before using it in your own environment.
 >

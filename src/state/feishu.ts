@@ -1,3 +1,4 @@
+import type { LiveContextResearch } from './live-context.ts'
 /** Feishu source adapter: one installation lease, committed cursors, bounded recovery and existing Trigger normalization. */
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -27,6 +28,7 @@ export interface FeishuSourceOptions {
   command?(trigger: Trigger, lease: SessionLease): Promise<boolean>
   health?(state: 'ready' | 'error' | 'paused' | 'starting', detail: string): void
   /** A shared broker holds the original installation lease; group subscriptions use their own scoped lease. */
+  contextResearch?: LiveContextResearch
   leaseId?: string
 }
 interface ChatCursor { recoveredThrough: string; topics: string[]; threadRoots?: Record<string, string> }
@@ -58,9 +60,12 @@ export class DurableFeishuSource {
       await tx.leases.assert(lease)
       const config = await access.configuration(tx)
       if (config.installation.appId !== bot.appId || config.installation.botId !== bot.botId) throw new StateConflict('Verified bot identity differs from installed mapping')
-      return config
+      return { ...config, directGrant: await access.directGrant(tx) }
     })
     if (!config.registry.scope({ source: trigger.source, meta: trigger.meta }).listened) return 'filtered'
+    if (access.direct) {
+      if (!config.directGrant?.enabled || trigger.at < config.directGrant.since || trigger.meta.direct !== true || trigger.meta.chatId !== access.direct.chatId || trigger.actor.id !== access.direct.actor) return 'filtered'
+    }
     if (Date.parse(trigger.at) < Math.max(Date.parse(config.group?.since ?? config.installation.since), Date.parse(config.installation.since))) return 'filtered'
     if (config.group) trigger.meta.loomSpace = config.group.spaceId
     // Feishu's live event and history APIs use different root IDs for replies in a
@@ -145,6 +150,7 @@ export class DurableFeishuSource {
         await tx.put('trigger', trigger.id, trigger, 0)
         await tx.put('disposition', trigger.id, { fanout: [], at: trigger.at, contextOnly: true }, 0)
         await recordFeishuSignal(tx, trigger)
+        await this.options.contextResearch?.record(tx, trigger)
         return 'stored'
       })
     }
@@ -156,13 +162,16 @@ export class DurableFeishuSource {
   }
   async recover(lease: SessionLease, signal: AbortSignal): Promise<void> {
     const { store, scope, access, wire } = this.options
-    const config = await store.transaction(scope, async tx => { await tx.leases.assert(lease); return access.configuration(tx) })
+    const config = await store.transaction(scope, async tx => { await tx.leases.assert(lease); return { ...await access.configuration(tx), directGrant: await access.directGrant(tx) } })
     if (!config.settings.sources.feishu?.enabled) throw new StateConflict('Source disabled before history recovery')
-    const chats = feishuSettings(config.registry).chats.filter(chat => !config.group || chat.chatId === config.group.chatId)
+    if (access.direct && !config.directGrant?.enabled) return
+    const chats = access.direct ? [{ chatId: access.direct.chatId }]
+      : feishuSettings(config.registry).chats.filter(chat => !config.group || chat.chatId === config.group.chatId)
     for (const chat of chats) {
       const id = `history/${chat.chatId}`, cursor = await store.transaction(scope, tx => tx.get<ChatCursor>('source-state', id))
-      const since = cursor?.value.recoveredThrough ?? config.group?.since ?? config.installation.since
-      const until = new Date().toISOString(), start = String(Math.floor(Math.max(Date.parse(config.installation.since), Date.parse(config.group?.since ?? config.installation.since), Date.parse(since) - 60_000) / 1000))
+      const activation = config.directGrant?.since ?? config.group?.since ?? config.installation.since
+      const since = cursor?.value.recoveredThrough ?? activation
+      const until = new Date().toISOString(), start = String(Math.floor(Math.max(Date.parse(config.installation.since), Date.parse(activation), Date.parse(since) - 60_000) / 1000))
       const topics = new Set(cursor?.value.topics ?? [])
       const scheduled = new Set(topics), containers = [{ type: 'chat', id: chat.chatId }, ...[...topics].map(id => ({ type: 'thread', id }))]
       for (const container of containers) {
@@ -182,7 +191,7 @@ export class DurableFeishuSource {
               if (!scheduled.has(message.thread_id)) { scheduled.add(message.thread_id); containers.push({ type: 'thread', id: message.thread_id }) }
             }
             if (topics.size > 500) throw new StateConflict('Too many active topics; explicit recovery partition required')
-            await this.ingest(historyEvent(message, chat.chatId, false), lease)
+            await this.ingest(historyEvent(message, chat.chatId, !!access.direct), lease)
           }
           if (result.has_more && (!result.page_token || seen.has(result.page_token))) throw new StateConflict('History cursor did not advance')
           page = result.has_more ? result.page_token : undefined; if (page) seen.add(page)

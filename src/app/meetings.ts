@@ -132,7 +132,7 @@ export class Meetings {
         if (!['checking', 'awaiting', 'started', 'transcribing'].includes(r.status)) return 'stored'
         if (no.test(text)) {
           if (r.ticketId && !this.host.controls.held(r.ticketId)) this.host.controls.change(r.ticketId, 'pause', this.host.controls.view(r.ticketId).revision)
-          this.save({ ...r, status: 'cancelled', detail: '主人在原线程取消。' }); this.queue(r, 'cancelled', '已取消这份录音的纪要处理。', String(trigger.meta.messageId)); return 'stored'
+          this.save({ ...r, status: 'cancelled', detail: '任务授权成员在原线程取消。' }); this.queue(r, 'cancelled', '已取消这份录音的纪要处理。', String(trigger.meta.messageId)); return 'stored'
         }
         if (!['checking', 'awaiting'].includes(r.status)) return 'stored'
         if (this.host.paused()) { this.queue(r, 'paused', '助手已暂停，未开始转写；恢复后请在原线程重新确认。'); return 'stored' }
@@ -199,8 +199,8 @@ export class Meetings {
     }
     this.host.store.atomic(() => {
       const decision = this.host.engine.decide(record.trigger.id, { kind: 'accept', title: `会议纪要 · ${record.file!.name}`,
-        scope: '主人已在本录音原线程确认生成会议纪要。先调用 orchestrator_transcribe_recording 完成授权转写，再用 orchestrator_read 读取 ticket/<本任务ID>/recording-transcript，按 next_offset 分页读完。仅依据此录音整理讨论要点、已明确决定、待办/负责人/截止时间与待确认项，按 [S1 00:00] 时间引用；匿名说话人编号不是真实身份，未明确的身份、决定和时间不得补造。说明自动转写可能有误。不得依据文件名或群外资料写纪要。通过 orchestrator_report ready 的 summary 提交完整纪要，宿主会生成附件并发回原线程。',
-        reason: '群录音持续委托与原线程主人明确确认。', rules: [record.ruleId], name: 'meeting-minutes',
+        scope: '任务授权成员已在本录音原线程确认生成会议纪要。先调用 orchestrator_transcribe_recording 完成授权转写，再用 orchestrator_read 读取 ticket/<本任务ID>/recording-transcript，按 next_offset 分页读完。仅依据此录音整理讨论要点、已明确决定、待办/负责人/截止时间与待确认项，按 [S1 00:00] 时间引用；匿名说话人编号不是真实身份，未明确的身份、决定和时间不得补造。说明自动转写可能有误。不得依据文件名或群外资料写纪要。通过 orchestrator_report ready 的 summary 提交完整纪要，宿主会生成附件并发回原线程。',
+        reason: '群录音持续委托与原线程任务授权成员明确确认。', rules: [record.ruleId], name: 'meeting-minutes',
         audit: { recording_id: record.id, consent_trigger: record.consentTrigger, confirmed_by: record.confirmedBy } })
       if (!decision.ticketId) throw new Error('录音任务未创建。')
       this.save({ ...record, status: 'started', ticketId: decision.ticketId })

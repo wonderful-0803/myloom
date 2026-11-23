@@ -7,6 +7,9 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { AccessDenied, AsyncTaskRuntime, bytesHash, confirmDrained, DurableArtifacts, LocalBlobStore, PostgresStateStore,
   ProductAccess, ProductSessions, productHttp, SqliteStateStore, StateConflict, StateProduct } from '../../src/state/index.ts'
 import type { BlobCatalog, StateStore, SettingsRecord, ArtifactPublish } from '../../src/state/index.ts'
+import { KV } from '../../src/kv.ts'
+import { specialistFor, mountSpecialist, selectSpecialist } from '../../src/worker-team.ts'
+import type { Ticket } from '../../src/core/index.ts'
 import { hash } from '../../src/state/hash.ts'
 import { SettingsSchema } from '../../src/policy.ts'
 import { feishuTrigger } from '../../src/sources/feishu-trigger.ts'
@@ -20,7 +23,7 @@ if (url && !new URL(url).pathname.endsWith('_test')) throw new Error('Product te
 const stores: StateStore[] = [], folders: string[] = [], stops: (() => Promise<unknown>)[] = []
 afterEach(async () => { await Promise.all(stops.splice(0).map(stop => stop())); await Promise.all(stores.splice(0).map(store => store.close())); await Promise.all(folders.splice(0).map(folder => rm(folder, { recursive: true, force: true }))) })
 for (const kind of ['sqlite', 'postgres'] as const) (kind === 'postgres' && !url ? describe.skip : describe)(`external-state product: ${kind}`, () => {
-  async function fixture() {
+  async function fixture(holdWork = true) {
     const folder = await mkdtemp(join(tmpdir(), 'loom-product-')); folders.push(folder)
     const scope = { tenantId: `test-${randomUUID()}`, spaceId: 'personal' }, path = join(folder, 'state.sqlite')
     const open = async () => { const store = kind === 'postgres' ? await PostgresStateStore.open({ connectionString: url }) : await SqliteStateStore.open(path); stores.push(store); return store }
@@ -31,7 +34,7 @@ for (const kind of ['sqlite', 'postgres'] as const) (kind === 'postgres' && !url
     })
     const artifacts = new DurableArtifacts({ store, scope, blobs, authorize: (tx, actor, subject, operation, version) => access.artifact(tx, actor, subject, operation, version) })
     const runtime = new AsyncTaskRuntime({ store, scope, actorId: 'ou_owner', authorize: access.authorize,
-      assess: async () => ({ kind: 'ignore', reason: 'fixture' }), work: async () => ({ state: 'hold', reason: 'Explicit fixture backend' }), stop: async () => ({ state: 'done' }),
+      assess: async () => ({ kind: 'ignore', reason: 'fixture' }), work: async () => holdWork ? { state: 'hold', reason: 'Explicit fixture backend' } : { state: 'done' }, stop: async () => ({ state: 'done' }),
       delivery: { authorize: async () => {}, send: async () => { throw new Error('No external messages in this test') } } })
     stops.push(() => runtime.stop())
     const product = new StateProduct({ store, scope, access, runtime, artifacts }), identity = (id: string = randomUUID()) => ({ id, userId: 'ou_owner' })
@@ -44,6 +47,42 @@ for (const kind of ['sqlite', 'postgres'] as const) (kind === 'postgres' && !url
     const publish = (overrides: Partial<ArtifactPublish> = {}) => artifacts.publish(identity(), { subject, body: 'Fictional R1 report', expectedVersion: 0, author: 'agent', writer, ...overrides })
     return { folder, scope, store, open, blobs, access, artifacts, runtime, product, identity, subject, writer, trigger, publish }
   }
+  it('routes authorized tickets to stable session plugins and projects real lease status', async () => {
+    const f = await fixture(false), product = new StateProduct({ ...f.product.options, workerTeam: true })
+    const ticket = (await f.store.transaction(f.scope, tx => tx.get<Ticket>('ticket', f.subject)))!.value
+    const roleFor = (title: string, recording = false) => selectSpecialist({ ...ticket, title }, recording)
+    expect([roleFor('撰写活动文案'), roleFor('整理会议纪要'), roleFor('汇总资料', true), roleFor('供应商调研'), roleFor('销售数据分析'), roleFor('处理工单')])
+      .toEqual(['writing', 'meeting', 'meeting', 'research', 'data', 'general'])
+    expect(roleFor('调研会议纪要工具')).toBe('research')
+    expect(roleFor('调研会议纪要工具', true)).toBe('meeting')
+    const original = await product.snapshot('ou_owner')
+    expect(original.workerTeam).toHaveLength(5)
+    expect(original.tasks[0]).toMatchObject({ specialist: { assigned: false }, executionState: 'queued' })
+    const lease = await f.store.transaction(f.scope, async tx => {
+      const first = specialistFor(ticket, false)
+      await tx.put('kv', KV.workerTeam.binding(ticket.id), first, 0, { relation: ticket.id })
+      expect(specialistFor({ ...ticket, title: '整理会议纪要' }, false, first)).toEqual(first)
+      return (await tx.leases.acquire('worker-' + ticket.id, 'actual-worker', 30000))!
+    })
+    expect((await product.snapshot('ou_owner')).tasks[0]).toMatchObject({ specialist: { assigned: true }, executionState: 'running' })
+    await f.store.transaction(f.scope, tx => tx.leases.release(lease))
+    const reopened = new StateProduct({ ...product.options, store: await f.open() })
+    expect((await reopened.snapshot('ou_owner')).tasks[0]).toMatchObject({ specialist: { assigned: true }, executionState: 'queued' })
+    await expect(reopened.snapshot('ou_other')).rejects.toBeInstanceOf(AccessDenied)
+    expect(await f.store.transaction({ ...f.scope, spaceId: 'other' }, tx => tx.scan('kv', { relation: ticket.id }))).toEqual([])
+  })
+  it('mounts ASR only on a meeting session with a recording connector', () => {
+    const tools = (role: 'meeting' | 'writing' | 'research', recorded: boolean) => {
+      const registered: string[] = []
+      mountSpecialist({ role, version: 1 }, { section: () => {}, tool: name => { registered.push(name) },
+        ...(recorded ? { transcribe: async () => ({}) } : {}) })
+      return registered
+    }
+    expect(tools('meeting', true)).toEqual(['orchestrator_transcribe_recording'])
+    expect(tools('meeting', false)).toEqual([])
+    expect(tools('writing', true)).toEqual(['loom_review_copy'])
+    expect(tools('research', false)).toEqual([])
+  })
   it('stores immutable scoped bytes, rejects symlinks and corruption, and refuses arbitrary object paths', async () => {
     const f = await fixture(), ref = await f.blobs.put(f.scope, Buffer.from('bytes'))
     expect(await f.blobs.put(f.scope, Buffer.from('bytes'))).toEqual(ref)

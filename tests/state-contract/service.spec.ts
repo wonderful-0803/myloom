@@ -3,6 +3,7 @@ import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { afterEach, describe, expect, it } from 'vitest'
 import { CompanyServer, DurableFeishuSource, AsyncTaskRuntime, DurableArtifacts } from '../../src/state/index.ts'
 import { NativeOfficeBackend } from '../../src/state/native.ts'
+import { validateDocx } from '../../src/state/docx.ts'
 import { groupWorkspace } from '../../src/group-mode.ts'
 import { feishuTrigger } from '../../src/sources/feishu-trigger.ts'
 import type { FeishuWire, SettingsRecord, StateStore } from '../../src/state/index.ts'
@@ -64,7 +65,10 @@ for (const dialect of ['sqlite', 'postgres'] as const) (dialect === 'postgres' &
     expect(host.failures).toEqual([]); expect(host.denied).toEqual(['orchestrator_unregistered_plugin'])
     const snapshot = await server.product.snapshot('ou_owner'), task = snapshot.tasks[0]!
     expect(snapshot.tasks).toHaveLength(1); expect(task.completed).toBe(true)
-    expect(files[0]!.target).toEqual({ messageId: 'om_native', threaded: true }); expect(files[0]!.bytes.toString()).toBe('已完成：完成整理。[R1]')
+    expect(files[0]!.target).toEqual({ messageId: 'om_native', threaded: true })
+    validateDocx(files[0]!.bytes)
+    expect((await server.product.artifact('ou_owner', task.id)).body).toBe('已完成：完成整理。[R1]')
+    expect(files[0]!.bytes.equals((await server.artifacts.read('ou_owner', task.id, 1, true)).bytes)).toBe(true)
     expect((await server.product.progress('ou_owner', task.id))).toMatchObject({ phase: uncertain ? 'pausing' : 'completed', toolCalls: 2, outputTokens: 23 })
     if (uncertain) {
       const receipt = snapshot.resultDeliveries[0]!

@@ -17,6 +17,7 @@ import { initializeRoleModel } from './role-models.ts'
 import { bundledSkills } from './skill-files.ts'
 import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
+import { specialistFor, mountSpecialist } from '../worker-team.ts'
 import { KV } from '../kv.ts'
 import { groupWorkspace, groupMaster, inGroup } from '../group-mode.ts'
 import type { TaskControls } from './task-control.ts'
@@ -228,7 +229,7 @@ export class Sessions {
           const group = groupWorkspace(this.host.store.settings())
           if (space !== group?.spaceId) throw new Error('运行模式已变化，请等待会话重新绑定。')
           if (group) {
-            const allowed = ['orchestrator_read', 'orchestrator_artifact', 'orchestrator_report', 'orchestrator_ack', 'orchestrator_trigger_handback', 'orchestrator_transcribe_recording',
+            const allowed = ['orchestrator_read', 'orchestrator_artifact', 'orchestrator_report', 'orchestrator_ack', 'orchestrator_trigger_handback', 'orchestrator_transcribe_recording', 'loom_review_copy',
               'orchestrator_route', 'orchestrator_eval', 'orchestrator_eval_read', 'orchestrator_eval_decide', 'orchestrator_reply', 'orchestrator_ticket_request_status', 'orchestrator_ticket_retry']
             if (!allowed.includes(name)) throw new Error('共享模式不允许此工具；授权及资源接入由管理者配置。')
             const check = (input: unknown): void => {
@@ -237,7 +238,7 @@ export class Sessions {
               for (const [field, id] of Object.entries(value)) {
                 if (field === 'trigger_id' && typeof id === 'string') {
                   const trigger = this.host.store.triggers.get(id)
-                  if (!trigger || !inGroup(trigger, group) || !groupMaster(group, trigger.actor.id)) throw new Error('请求不属于当前获授权主人。')
+                  if (!trigger || !inGroup(trigger, group) || !groupMaster(group, trigger.actor.id)) throw new Error('请求不属于当前任务授权成员。')
                 }
                 if (field === 'ticket_id' && typeof id === 'string') {
                   const ticket = this.host.store.tickets.get(id), origin = ticket && this.host.store.triggers.get(ticket.origin.triggerId)
@@ -283,12 +284,13 @@ export class Sessions {
     this.retryHealth.restore(agent.id, agent.session.snapshotEvents())
     if (agent.status === 'idle') this.retryHealth.clear(agent.id)
     this.updateModelHealth()
+    let specialistInstructions = ''
     // Disable variable interpolation so literal ${{ ... }} expressions in team prompts are preserved.
     binding.disposers.push(agent.ctx.systemPrompt.section({ name: 'dsh-superagent-policy', order: 9999, interpolate: false, text: context => {
       const version = this.promptFor(agent, context.signal !== undefined)
       const current = ticket && host.store.tickets.get(ticket.id)
       const composed = host.prompts.compose(version.config, master ? 'orchestrator' : 'worker', current ? host.environment(current) : undefined)
-      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${current ? mandateInstructions(current.mandate) : ''}`
+      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${current ? mandateInstructions(current.mandate) : ''}${specialistInstructions}`
     }, ...(master ? { complete: true } : {}) }))
     // A recreated skill scope (e.g. after the skills service restarts) starts empty, so reset `binding.skills` before rebinding.
     const skillScope = agent.ctx.inject(['skills'], scope => {
@@ -301,7 +303,22 @@ export class Sessions {
     // Bail out if the agent was disposed while awaiting the skill scope.
     if (this.bindings.get(agent) !== binding) return
     const register = this.registerTool(agent, binding)
-    for (const tool of host.tools(agent, ticket)) register(tool.name, tool.description, tool.schema, tool.execute)
+    const tools = host.tools(agent, ticket)
+    for (const tool of tools) register(tool.name, tool.description, tool.schema, tool.execute)
+    if (ticket && liveTicket(ticket)) {
+      const key = KV.workerTeam.binding(ticket.id), saved = host.store.get(key)
+      const origin = host.store.triggers.get(ticket.origin.triggerId)
+      const role = specialistFor(ticket, typeof origin?.meta.recordingId === 'string', saved, origin?.text)
+      mountSpecialist(role, {
+        section: text => { specialistInstructions = '\n' + text },
+        // The personal recording adapter already mounts the ticket-bound ASR tool above.
+        // The private Codex daily session keeps its explicitly limited three-tool contract.
+        tool: (name, description, schema, execute) => {
+          if (ticket.mandate.actor.source !== 'codex-daily') register(name, description, schema, execute)
+        },
+      })
+      if (!saved) host.store.set(key, role)
+    }
     if (master) {
       const parent = scopeParentOf(agent)
       const space = groupWorkspace(host.store.settings())?.spaceId
@@ -349,14 +366,14 @@ export class Sessions {
       const group = groupWorkspace(store.settings()), space = current?.mandate.basis.scope?.loomSpace
       if (group || space) {
         if (!group || space !== group.spaceId || !current || !groupMaster(group, current.mandate.actor.id)) return '共享任务授权已撤销'
-        if (!['orchestrator_read', 'orchestrator_artifact', 'orchestrator_report', 'orchestrator_ack', 'orchestrator_trigger_handback', 'orchestrator_transcribe_recording'].includes(execution.name))
+        if (!['orchestrator_read', 'orchestrator_artifact', 'orchestrator_report', 'orchestrator_ack', 'orchestrator_trigger_handback', 'orchestrator_transcribe_recording', 'loom_review_copy'].includes(execution.name))
           return 'Loom 共享模式未接入此通用工具。生成 Word 请使用 orchestrator_report.document={format:"docx",filename:"report.docx"}；这不是飞书权限不足。其他未支持的能力需要开发接入。'
       }
       if (this.host.controls?.held(ticketId)) return 'Task paused or under human control; only the operator can return it'
       return !current || !liveTicket(current) ? 'Ticket ended; new work needs a new authorized ticket' : undefined
     }
     return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(guard), agent.ctx.on('tools/execute', async (execution, next) => {
-      if (execution.name.startsWith('orchestrator_')) return next()
+      if (execution.name.startsWith('orchestrator_') || execution.name === 'loom_review_copy') return next()
       const invoke = async (signal: AbortSignal) => {
         const ticket = store.tickets.get(ticketId)
         if (!ticket || !liveTicket(ticket)) throw new Error('Ticket ended; dispatch refused')

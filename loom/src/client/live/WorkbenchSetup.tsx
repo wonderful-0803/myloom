@@ -45,8 +45,8 @@ export function WorkbenchSetup({ initial, full = false, onReady }: { initial: Wo
   };
   return <div className={full ? 'lv-workbench-setup is-full' : 'lv-workbench-setup'}>
     <Panel title={full ? '欢迎使用 Loom' : '飞书机器人绑定'} note={full ? '使用飞书身份进入，不设置 Loom 独立密码。' : '先验证机器人身份，再由管理员确认平台权限和发布状态。'}>
-      <Facts items={[['飞书 UID', <code key="uid">{status.uid}</code>], ['租户', <code key="tenant">{status.tenantKey}</code>], ['当前业务授权', status.authorized ? '已授权' : '待管理员加入主人名单']]} />
-      {!status.canManage && !status.authorized && <Alert tone="error">当前 UID 已被可信识别，但还没有任务、群和产物权限。请让 Loom 管理者把你加入对应群的主人名单。</Alert>}
+      <Facts items={[['飞书 UID', <code key="uid">{status.uid}</code>], ['租户', <code key="tenant">{status.tenantKey}</code>], ['当前业务授权', status.authorized ? '已授权' : '待管理员加入任务授权成员名单']]} />
+      {!status.canManage && !status.authorized && <Alert tone="error">当前 UID 已被可信识别，但还没有任务、群和产物权限。请让 Loom 管理者把你加入对应群的任务授权成员名单。</Alert>}
       {!status.canManage && status.authorized && <Alert>当前 UID 可以使用已授权工作空间，但机器人运行连接只允许安装管理者登记和切换。</Alert>}
       {current.status !== 'unconfigured' && <div className="lv-stack-sm"><div className="lv-health"><Pill tone={current.status === 'verified' ? 'done' : 'attn'}>{current.status === 'verified' ? '机器人已验证' : '等待平台权限确认'}</Pill>{current.requiresRestart && <Pill>重启后切换运行来源</Pill>}</div><p className="lv-fine">{current.name} · <code>{current.appId}</code></p></div>}
       <div className="lv-actions"><button type="button" className="lv-btn" onClick={() => void quickCreate()} disabled={busy}>创建新的飞书智能体应用</button><span className="lv-fine">平台创建和审批仍由飞书完成</span></div>

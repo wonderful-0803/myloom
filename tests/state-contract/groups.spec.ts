@@ -4,7 +4,7 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
-import { CompanyServer, CompanyGroups, GroupEventBroker, CompanyCapacity, productHttp, groupCompanyConfig, AccessDenied } from '../../src/state/index.ts'
+import { CompanyServer, CompanyGroups, AppGroupAdmins, GroupEventBroker, CompanyCapacity, productHttp, groupCompanyConfig, AccessDenied } from '../../src/state/index.ts'
 import type { FeishuWire, SettingsRecord, CompanyGroupRecord, CompanyBackend } from '../../src/state/index.ts'
 import { NativeOfficeBackend } from '../../src/state/native.ts'
 import { nativeFixture } from './fixtures/native.ts'
@@ -13,19 +13,28 @@ const closes: (() => Promise<unknown>)[] = []
 afterEach(async () => { for (const close of closes.splice(0).reverse()) await close() })
 async function until(check: () => boolean | Promise<boolean>) { const end = performance.now() + 8000; while (performance.now() < end) { if (await check()) return; await delay(10) } throw Error('Multi-group checkpoint timeout') }
 for (const dialect of ['sqlite', 'postgres'] as const) (dialect === 'postgres' && !testURL ? describe.skip : describe)(`independent group host: ${dialect}`, () => {
-  async function fixture(failFirstBoot = false) {
+  async function fixture(failFirstBoot = false, pilot = false) {
     const f = await productFixture(dialect, true); closes.push(f.close)
     const lifetime = new AbortController(), queue: unknown[] = []; let wake: (() => void) | undefined, watches = 0
     const files: { target: { messageId?: string }; body: string }[] = []
-    let loginActor = 'ou_owner'
+    let loginActor = 'ou_owner', administrator: string | undefined = 'ou_third'
+    let roleReads = 0
     const wire: FeishuWire = { verify: async () => {}, async *events(signal, ready) {
       watches++; ready?.(); const abort = () => wake?.(); signal.addEventListener('abort', abort, { once: true })
       try { while (!signal.aborted) { if (queue.length) yield queue.shift(); else await new Promise<void>(done => { wake = done; if (signal.aborted) done() }) } }
       finally { signal.removeEventListener('abort', abort) }
     }, lark: async <T>(args: string[]): Promise<T> => {
+      if (args.includes('/open-apis/application/v6/applications/cli_test/collaborators')) {
+        roleReads++
+        expect(JSON.parse(args[args.indexOf('--params') + 1]!)).toEqual({user_id_type: 'open_id'})
+        if (administrator === undefined) throw Error('permission unavailable')
+        return {collaborators: [{type:'developer', user_id:'ou_developer'}, {type:'operator', user_id:'ou_ops'}, {type:'administrator', user_id:administrator}]} as T
+      }
       if (args.includes('/open-apis/im/v1/messages')) return { items: [], has_more: false } as T
-      if (args.includes('/open-apis/im/v1/chats')) return { items: [{ chat_id: 'oc_test', name: 'A' }, { chat_id: 'oc_second', name: 'B' }], has_more: false } as T
+      if (args.includes('/open-apis/im/v1/chats')) return { items: [{ chat_id: 'oc_test', name: 'A' }, { chat_id: 'oc_second', name: 'B' }, ...(pilot ? [{chat_id:'oc_other',name:'Other group'},{chat_id:'oc_partial',name:'Unavailable group'}] : [])], has_more: false } as T
       if (args.some(arg => arg.startsWith('/open-apis/im/v1/chats/'))) return { name: 'Verified B' } as T
+      if (args.includes('+chat-members-list') && args.includes('oc_other')) return {users:[{member_id:'ou_other'}],has_more:false} as T
+      if (args.includes('+chat-members-list') && args.includes('oc_partial')) return {users:[{member_id:'ou_third'}],has_more:true} as T
       if (args.includes('+chat-members-list')) return { users: [{ member_id: 'ou_owner', name: 'Owner' }, { member_id: 'ou_third', name: 'Third' }], has_more: false } as T
       return { message_id: 'om_text_' + randomUUID() } as T
     }, file: async (target, _filename, bytes) => { files.push({ target, body: Buffer.from(bytes).toString() }); return 'om_file_' + randomUUID() } }
@@ -47,7 +56,7 @@ for (const dialect of ['sqlite', 'postgres'] as const) (dialect === 'postgres' &
       servers.push(server); await server.start(); return server
     }
     const primary = await make(f.scope.spaceId, 'oc_test')
-    const groups = await CompanyGroups.open({ store: f.store, primary, wire, factory: (record: CompanyGroupRecord) => {
+    const groups = await CompanyGroups.open({ store: f.store, primary, wire, admission: pilot ? new AppGroupAdmins(wire, 'cli_test', 'ou_owner') : undefined, factory: (record: CompanyGroupRecord) => {
       if (failFirstBoot) { failFirstBoot = false; throw Error('Synthetic native boot interruption') }
       return make(record.spaceId, record.chatId)
     } })
@@ -56,8 +65,22 @@ for (const dialect of ['sqlite', 'postgres'] as const) (dialect === 'postgres' &
     const publish = (raw: unknown) => { queue.push(raw); wake?.() }
     const create = (patch = {}) => groups.create('ou_owner', { chatId: 'oc_second', masters: ['ou_owner', 'ou_third'], mode: 'auto', requestId: randomUUID(), ...patch })
     await until(() => primary.sourceHealth === 'ready')
-    return { ...f, groups, broker, primary, servers, wire, files, hosts, create, publish, watches: () => watches, actor: (value: string) => { loginActor = value }, assets }
+    return { ...f, setAdmin: (value?: string) => { administrator = value }, roleReads: () => roleReads, groups, broker, primary, servers, wire, files, hosts, create, publish, watches: () => watches, actor: (value: string) => { loginActor = value }, assets }
   }
+  it('resolves historical senders for authorized group readers without exposing the roster or granting task authority', async () => {
+    const f = await fixture()
+    f.publish(f.raw('sender-display', 'ordinary group discussion', { sender_id: 'ou_third', mentions: [] }))
+    await until(async () => {
+      const snapshot = await f.primary.product.snapshot('ou_second')
+      return snapshot.events.some(event => event.actor === 'ou_third' && event.actorName === 'Third')
+    })
+    const snapshot = await f.primary.product.snapshot('ou_second')
+    expect(snapshot.events[0]).toMatchObject({ chat: 'oc_test', actor: 'ou_third', actorName: 'Third', contextOnly: true })
+    expect(snapshot.workspace?.group?.masters.map(person => person.id)).not.toContain('ou_third')
+    expect(snapshot.tasks).toHaveLength(0)
+    await expect(f.primary.product.snapshot('ou_third')).rejects.toThrow()
+    await expect(f.primary.product.handle('ou_second','GET',['workspace','members'],{chatId:'oc_test'},undefined,'read')).rejects.toThrow()
+  })
   it('shares one real connection and creates distinct task/context/artifact authorities with original-thread delivery', async () => {
     const f = await fixture(), added = await f.create(), second = f.servers[1]!
     await until(() => second.sourceHealth === 'ready')
@@ -117,6 +140,49 @@ for (const dialect of ['sqlite', 'postgres'] as const) (dialect === 'postgres' &
     await second.product.handle('ou_owner', 'PUT', ['workspace'], {}, { mode: 'group', revision: config.row.value.revision, chatId: 'oc_second', masters: [{ id: 'ou_owner' }] }, 'remove-third-user')
     expect((await request('/orchestrator/api/loom?workspace=' + added.spaceId)).status).toBe(403)
     expect((await f.groups.list('ou_owner')).groups.find(group => group.spaceId === added.spaceId)?.enabled).toBe(false)
+  })
+  it('lets a verified app admin register only a group they belong to, preserving independent workspace authority', async () => {
+    const f = await fixture(false, true)
+    const actor = 'ou_third', input = { chatId: 'oc_second', masters: [actor], mode: 'observe', requestId: randomUUID() }
+    const [directory, developer, ops] = await Promise.all([actor, 'ou_developer', 'ou_ops'].map(user => f.groups.list(user)))
+    expect(directory).toMatchObject({ groups: [], operator: actor, canManage: true, canBrowseChats: true })
+    expect(developer?.canManage).toBe(false); expect(ops?.canManage).toBe(false); expect(f.roleReads()).toBe(1)
+    expect(await f.groups.chats(actor)).toEqual({chats:[{chatId:'oc_second',name:'B'}],incomplete:true})
+    await expect(f.groups.chats('ou_developer')).rejects.toBeInstanceOf(AccessDenied)
+    await expect(f.groups.resolve(actor, f.scope.spaceId)).rejects.toBeInstanceOf(AccessDenied)
+    await expect(f.groups.create('ou_developer',input)).rejects.toBeInstanceOf(AccessDenied)
+    await expect(f.groups.create(actor, {...input, masters:['ou_owner']})).rejects.toBeInstanceOf(AccessDenied)
+    expect(await f.groups.members(actor,'B')).toMatchObject({chatId:'oc_second',name:'Verified B'})
+    const {spaceId} = await f.groups.create(actor, input)
+    expect((await f.groups.chats(actor)).chats).toEqual([])
+    expect((await f.groups.create(actor,input)).spaceId).toBe(spaceId)
+    expect((await f.groups.list(actor)).groups.map(g=>g.spaceId)).toEqual([spaceId])
+    await expect(f.groups.resolve('ou_owner', spaceId)).rejects.toBeInstanceOf(AccessDenied)
+    await expect(f.groups.retry(actor, f.scope.spaceId)).rejects.toBeInstanceOf(AccessDenied)
+    f.setAdmin('ou_outside')
+    await expect(f.groups.create(actor, {...input, chatId:'oc_new',requestId:randomUUID()})).rejects.toBeInstanceOf(AccessDenied)
+    await expect(f.groups.members('ou_outside','oc_new')).rejects.toBeInstanceOf(AccessDenied)
+    expect((await f.groups.list(actor)).groups).toHaveLength(1)
+    expect((await f.groups.list(actor)).canManage).toBe(false)
+  })
+  it('resolves a named group in one registration, defaults to only the actor and observes on replay', async () => {
+    const f = await fixture(false,true), actor = 'ou_third'
+    const input = { reference:'B', requestId:randomUUID() }
+    await expect(f.groups.create('ou_developer',input)).rejects.toBeInstanceOf(AccessDenied)
+    await expect(f.groups.create(actor,{...input, masters:['ou_owner']})).rejects.toThrow()
+    await expect(f.groups.create(actor,{...input, reference:'UNKNOWN'})).rejects.toThrow('群 ID')
+    const {spaceId} = await f.groups.create(actor,input)
+    expect((await f.groups.create(actor,input)).spaceId).toBe(spaceId)
+    const cfg = await f.store.transaction({...f.scope, spaceId}, tx=>f.primary.access.configuration(tx))
+    expect(cfg.group?.masters.map(m=>m.id)).toEqual([actor])
+    expect(cfg.settings.eval.mode).toBe('observe')
+    await expect(f.groups.resolve('ou_owner',spaceId)).rejects.toBeInstanceOf(AccessDenied)
+  })
+  it('keeps access to existing tasks independent from a missing collaborator scope and refuses new admissions', async () => {
+    const f = await fixture(false, true); f.setAdmin(undefined)
+    expect(await f.groups.list('ou_third')).toMatchObject({ groups: [], canManage: false, admissionRole:'unavailable' })
+    await expect(f.groups.create('ou_third', {chatId:'oc_second',masters:['ou_third'],mode:'auto',requestId:randomUUID()})).rejects.toThrow('暂时无法核验')
+    expect(await f.groups.list('ou_owner')).toMatchObject({ canManage:true, groups:[{spaceId:f.scope.spaceId}] })
   })
   it('persists failed registration for an explicit retry with the same scope and rejects a corrupt group directory', async () => {
     const f = await fixture(true), requestId = randomUUID()

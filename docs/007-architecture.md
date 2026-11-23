@@ -421,6 +421,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/execution/gateway-config.ts` | Private Gateway Ed25519 identity and TLS material loading/creation with ownership and permission checks |
 | `src/execution/gateway.ts` | Pairing/device directory, scoped multi-group Gateway request ledger, signed permits and authenticated device transport |
 | `src/execution/tls.ts` | TLS 1.3 Runner handshake, framed RPC transport, heartbeat, timeout and disconnect handling |
+| `src/context-opportunity.ts` | Offline context-opportunity assessment, scoped candidate-task ledger and synthetic replay fixtures; not wired into Feishu or Worker runtime |
 | `src/infra/commands.ts` | `Commands`, the CLI transport: `run`; `api` and `pages`, limited to the configured repository and validated; `lark` as the bot; `git`. `CliError` carries the code a command's output reports, such as a GitHub HTTP status, and a command that prints nothing fails with how it ended, never with its arguments; `validItems` skips and counts the malformed items of a list |
 | `src/infra/environment.ts` | The agent's process environment: command shims, the git configuration and credential helper, `runAsWorker`, and the checks of the environment and of a Ticket's directory |
 | `src/infra/process.ts` | Native Node CLI argument arrays and platform-specific workspace preparation shells |
@@ -441,6 +442,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/feishu-trigger.ts` | Feishu messages as Triggers, by one rule for live events, history pages and topic pages |
 | `src/sources/feishu-loops.ts` | The Feishu loops: the event consumer, history recovery, chat names and polling of subscribed topics |
 | `src/sources/feishu-channel.ts` | The Feishu Channel: topic replies, `sent` or `gone` |
+| `src/sources/feishu-members.ts` | Reads the group roster and caches display names per installation and workspace for message lists |
 | `src/sources/feishu-read.ts` | The `feishu/` reads of a Trigger's message, its root, parent and topic, and `feishuThreadContext`, which gives them to assessments with their images |
 | `src/sources/admission-context.ts` | The bounded window an assessment starts from: the first pages of a Trigger's Thread, read through its kind, and the messages around the Trigger |
 | `src/sources/feishu-image.ts` | Reads a Feishu message's image as an attachment for the assessing Session |
@@ -473,8 +475,14 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/state/blobs.ts` | Scoped immutable persistent-volume blob storage with symlink, digest and atomic publication checks |
 | `src/state/docx.ts` | Bounded ZIP/OOXML integrity checks on actual Word bytes |
 | `src/state/artifacts.ts` | Immutable body/binary manifests, human CAS edits, reference catalog and delayed GC |
+| `src/state/app-group-admins.ts` | Verifies the current company bot's application administrator role for shared group admission |
 | `src/state/access.ts` | Installation and current user/source/task/artifact authority on external transactions |
 | `src/state/auth.ts` | Browser-bound one-use Feishu login and revocable external server sessions |
+| `src/state/live-context.ts` | Records bounded discussion and intake decisions for explicitly enabled research spaces |
+| `src/state/memory-privacy.ts` | Body-free erasure markers kept outside the database recovery timeline |
+| `src/state/memory-workflow.ts` | Authorized Feishu inputs and artifact structure changes, native turn recall and private attribution |
+| `src/state/personal-installations.ts` | Tenant-verified employee bot ownership, one-time callback, group activation and runtime restore |
+| `src/state/personal-memory.ts` | Portal-identity-bound personal evidence, idle Dreaming, preference lifecycle and separate private model tasks |
 | `src/state/workbench.ts` | Feishu Workbench UID onboarding, bot credential probe, default permission manifest and private secret reference registration |
 | `src/state/operator-login.ts` | Explicit SSH-only loopback pilot login with expiring one-use operator codes and current installation authorization |
 | `src/state/http.ts` | Authenticated company product routes, CSRF, safe assets and authorized downloads |
@@ -488,8 +496,10 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/state/migrate.ts` | Read-only legacy dry-run, scoped staged import, digest verification and explicit activation |
 | `src/state/company-groups.ts`, `group-broker.ts`, `company-capacity.ts` | Explicit durable group directory, single leased Feishu stream, per-group native roots and shared bounded compute; see `docs/MULTI_GROUP.md` |
 | `src/state/backup.ts` | Portable offline state and blob rollback with CAS/tombstone retention and held jobs |
+| `src/worker-team.ts` | Versioned specialist selection, session plugin mount and ticket-scoped assignment |
 | `src/state/worker-sandbox.ts`, `src/state/worker-capabilities.ts`, `scripts/company-worker-sandbox.mjs` | Worker capability/resource policy, task environment containment, and reviewed DSH sandbox adapter |
 | `src/state/signals.ts` | Feishu and Runner signal normalization, bounded coalescing keys, immutable audit traces and signal deduplication |
+| `src/state/context-opportunity.ts` | Offline StateStore adapter for contextual opportunity decisions, observe/auto disposition and durable replay deduplication; it does not start a source or Worker |
 | `src/state/meetings.ts` | Existing recording consent/ASR workflow on awaited external state and immutable transcript references |
 | `src/state/recovery.ts` | Evidence-based operator reconciliation without automatic resend or resume |
 | `src/dsh-state.ts` | Opt-in PostgreSQL native provider entry; company adoption explicitly selects the same authority |
@@ -513,6 +523,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | --- | --- |
 | `tests/state-contract/worker-capabilities.spec.ts` | Native DSH tools, subagent/control surface, task path containment, external connector authorization, and Linux sandbox execution |
 | `tests/state-contract/signals.spec.ts` | Feishu message/attachment/follow-up normalization, bounded coalescing, signal audit deduplication and source-trace persistence |
+| `tests/state-contract/context-opportunity.spec.ts` | StateStore-backed observe/auto policy decisions, restart deduplication, policy upgrade and changed-message refusal |
 | `tests/state-contract/lan-gateway.spec.ts`, `loom/src/client/live/request-id.test.ts` | LAN subnet/Host/Origin/path boundaries, unchanged CSRF and ACL, HTTP request IDs without randomUUID |
 | `tests/dsh-state/provider.spec.ts` | SQLite/PostgreSQL native persistence, live Session events, failure barriers, exact retries, corruption and scoped lease ownership |
 | `tests/dsh-state/company-profile.spec.ts` | Independent private profile placement, pinned nested preset dependencies and refusal of a conflicting graph before service startup |
@@ -524,6 +535,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/state-contract/groups.spec.ts` | SQLite/PostgreSQL group isolation, membership/SSO, retries, lease/overflow, source enable boundaries and host capacity |
 | `loom/src/client/live/GroupSpaces.test.tsx`, `api.test.ts` | Explicit group registration and in-flight request scope binding |
 | `tests/state-contract/product.spec.ts` | Blob/Word integrity, authorization, human edits, browser login, CSRF and live product HTTP |
+| `tests/state-contract/live-context.spec.ts` | Group research decisions, context authority and replay protection |
+| `tests/state-contract/employee-installations.spec.ts` | Isolated employee onboarding, callback replay, real HTTP ACL and runtime restore in SQLite and PostgreSQL |
+| `tests/state-contract/personal-memory.spec.ts` | Idle preemption, cross-session recall, correction and replay, private Word downloads, and authenticated account isolation |
 | `tests/state-contract/workbench.spec.ts` | Feishu UID-only onboarding, bot identity probe, private secret storage, permission manifest state and business ACL separation |
 | `tests/state-contract/migration.spec.ts` | Frozen legacy import, retained human/binary versions, unknown sends and interrupted staging recovery |
 | `tests/state-contract/backup.spec.ts` | Portable cross-adapter rollback, revisions, tombstones, blobs, held jobs and stopped-source checks |
@@ -551,6 +565,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/sources.spec.ts` | The Feishu and GitHub Sources on a `SourceContext`: translation, polls and read positions, the pull request rules, health |
 | `tests/commands.spec.ts` | CLI calls as the deployment's accounts, the Channels' answers, and repository-scoped GitHub calls |
 | `tests/windows-process.spec.ts` | Windows native CLI arguments and environment, CRLF wrapper ownership, bot-only setup probes and PowerShell preparation |
+| `tests/feishu-member-names.spec.ts` | Checks concurrent name lookups, workspace isolation, temporary failures and retry |
 | `tests/feishu-read.spec.ts`, `tests/github-read.spec.ts` | Feishu and GitHub reads |
 | `tests/admission-context.spec.ts`, `tests/feishu-image.spec.ts` | The Thread window of assessments, and Feishu image reads |
 | `tests/assessment.spec.ts` | What the MasterAssessor keeps per Eval, and when it lets go |
@@ -575,6 +590,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/execution-port.spec.ts` | Local workspace and native result preservation, legacy targets, Runner refusal without local side effects, subagent bindings, dispatch revalidation and unknown/stop control semantics |
 | `tests/feishu-assistant.spec.ts` | Real source ingress for owner task queries and controls, private report exports, replay/freshness/revision checks, authorization revocation and uncertain sends |
 | `tests/feishu-mail.spec.ts` | Fixed-recipient Feishu/163 mail previews, confirmation, provider/account binding, SMTP acceptance versus delivery, pause/revocation, unknown outcomes and private ingress |
+| `tests/context-opportunity-replay.spec.ts` | Offline contextual opportunity judgement, answer convergence, scoped task deduplication, cooldown and sensitive/chatter boundaries |
 | `tests/artifacts.spec.ts` | Immutable report revisions, source revocation, drained human control and stale Worker publication conflicts |
 | `tests/loom-live-sync.spec.ts` | Slow request completion, hidden embedded tabs, route/visibility refresh, abort and stale-data retry behavior |
 | `tests/loom.spec.ts` | The live Loom adapter: shared records, source revocation, control and artifact revisions, draft confirmation and mail permits |

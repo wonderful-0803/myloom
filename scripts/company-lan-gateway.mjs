@@ -68,7 +68,7 @@ export function createLanGateway({ origin, upstream, cidr, tlsKey, tlsCert }) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   const { values } = parseArgs({ options: { origin: { type: 'string' }, upstream: { type: 'string' }, subnet: { type: 'string' }, 'tls-key': { type: 'string' }, 'tls-cert': { type: 'string' } } });
-  if (!values.origin || !values.upstream || !values.subnet) throw Error('Required: --origin http://PRIVATE_IP:PORT --upstream http://127.0.0.1:PORT --subnet CIDR');
+  if (!values.origin || !values.upstream || !values.subnet) throw Error('Required: --origin http(s)://PRIVATE_IP:PORT --upstream http://127.0.0.1:PORT --subnet CIDR');
   const origin = new URL(values.origin);
   const server = createLanGateway({ origin: values.origin, upstream: values.upstream, cidr: values.subnet, tlsKey: values['tls-key'], tlsCert: values['tls-cert'] });
   server.listen(Number(origin.port || 80), origin.hostname, () => console.log('Loom LAN gateway ready at ' + origin.origin + '/orchestrator/loom/'));

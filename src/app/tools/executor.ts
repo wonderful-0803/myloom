@@ -14,12 +14,14 @@ import type { ResultDelivery } from '../result-delivery.ts'
 import type { Meetings } from '../meetings.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 import { groupWorkspace } from '../../group-mode.ts'
-import { DocumentOutputSchema } from '../../document-format.ts'
+import { KV } from '../../kv.ts'
+import { checkWritingFinal } from '../../worker-team.ts'
+import { DocumentOutputSchema, finalDocument } from '../../document-format.ts'
 import { generateDocument } from '../../documents.ts'
 
 export interface ExecutorToolsHost {
   readonly engine: Pick<EngineForExecutor, 'report' | 'reply' | 'markUnrelated' | 'handback' | 'followForContext'>
-  readonly store: Pick<Store, 'tickets' | 'replyStatus' | 'atomic'>
+  readonly store: Pick<Store, 'tickets' | 'replyStatus' | 'atomic' | 'get'>
   readonly sessions: Pick<Sessions, 'relay' | 'notify'>
   readonly resources: ResourceHost
   readonly controls?: TaskControls
@@ -128,12 +130,16 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         if (shared && args.artifact_file) throw new Error('共享模式请通过 summary 提交完整正文；系统生成附件，不读取工作区文件。')
         if (args.artifact_file && args.state !== 'ready') throw new Error('Only a ready report can publish artifact_file')
         if (args.document && (args.state !== 'ready' || args.artifact_file)) throw new Error('Word 仅用于 ready 定稿，不能同时指定 artifact_file。')
-        if (args.state === 'ready' && host.artifacts?.requestedFormat(current) === 'docx' && !args.document) throw new Error('本任务明确要求 Word，请传 document={format:"docx",filename:"report.docx"}，summary 为完整正文。不能用 TXT 替代；不需要另开飞书权限。')
+        const role = host.store.get(KV.workerTeam.binding(ticketId))?.role
+        const output = args.state === 'ready' ? finalDocument(codex ? undefined : role, current.title, args.document) : undefined
+        if (args.state === 'ready' && host.artifacts?.requestedFormat(current) === 'docx' && !output) throw new Error('本任务明确要求 Word，请传 document={format:"docx",filename:"report.docx"}，summary 为完整正文。不能用 TXT 替代；不需要另开飞书权限。')
         const file = args.artifact_file ? host.artifacts?.readReportFile(current, args.artifact_file) : undefined
         if (args.artifact_file && !file) throw new Error('Report file publication is unavailable')
         if (args.state === 'ready' || args.state === 'progress') host.artifacts?.checkReport(current, args.artifact_version)
         const requirement = host.artifacts?.requirement(current)
-        const document = args.document ? await generateDocument(current.title, args.summary, args.document, signal) : undefined
+        const body = file?.body ?? args.summary
+        if (args.state === 'ready') checkWritingFinal(role, body)
+        const document = output ? await generateDocument(current.title, body, output, signal) : undefined
         signal.throwIfAborted()
         // Claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and a recorded report always reaches the main Session.
         return host.store.atomic(() => {

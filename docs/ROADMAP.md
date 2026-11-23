@@ -26,6 +26,9 @@
 
 - [ ] 明确飞书监听范围、可读取资源及个人授权依据；无 @ 的发现能力依赖实际可接收的群消息范围。
 - [ ] 结合连续讨论判断目标、对象、交付物及工作依据，检查已有任务，避免重复接单。
+  - 2026-11-19 离线实验已将上下文机会接入策略门禁，SQLite 与隔离 PostgreSQL 18.6 上的候选和决策回执逐条一致。6 个合成场景在 off／observe／auto 下分别创建 0／6／6 条候选。数据库与回放进程重启后 45 次重投全部去重，observe → auto → observe 往返切换与同一新消息并发重投均复用原候选。真实群、Provider／模型判断和生产交付仍待验收。[实施、边界与复现](CONTEXT_OPPORTUNITY_REPLAY.md)
+  - 2026-11-19 继续用独立 PostgreSQL 回放 auto 候选到实际 AsyncOrchestrator／AsyncTaskRuntime 与 `NativeOfficeBackend` DSH Worker 链路：确定性模式完成 1 条工单、1 次 Worker 适配调用、3 次受限 Session 工具调用、2 个持久交付意图；数据库和回放进程重启后重投 4 条原消息全部去重，重新装配 Worker 但新增 Worker 调用与模拟发送均为 0。新增 live Provider 模式以 `deepseek-v4.1-flash-1017` 驱动同一受限工具循环，仍只使用合成输入、隔离 PostgreSQL 和本地交付替身；全局 DSH AgentLoop、联网插件、真实群聊与真实发送仍待验收。[完整链路回放](CONTEXT_OPPORTUNITY_REPLAY.md)
+  - 2026-11-19 使用原始四条 JEV 合成讨论完成上述完整 AgentLoop 验收。第四条产生可处理候选，DSH rc.3 真实 Router 建单，真实 Worker 生成问题简报并交付到本地原线程替身。有序重启与人工接管两组各交付一次；PostgreSQL 重启后重投原消息，两组新增模型调用、Worker 执行和交付均为零。接管后旧 Assignment 的挂起作业清理仍待处理。[复现与边界](CONTEXT_OPPORTUNITY_REPLAY.md#四条-jev-消息进入真实-rc3-router-和-worker)
 - [ ] 区分候选线索、明确请求和预授权规则；信息不足时保留线索，不擅自扩大工作范围。
 - [x] 为主动规则提供观察模式，先记录拟执行的工作，再按配置启用自动执行。实现复用现有策略评估与规则；`tests/personal.spec.ts` 覆盖 observe/auto，真实测试群的无 @ 请求得到 `wouldAccept` 且无任务、无交付，见 `PERSONAL_ACCEPTANCE.md`。2026-11-04 按用户要求切为 auto，Loom 已提供模式及基础规则开关，范围与真实验收见 `PERSONAL_ACCEPTANCE.md`。
 - [x] 本机所有者可在 Loom 创建和启停“持续委托”，为单条规则明确目标、群范围、可选关键词及观察／自动模式，关联其任务与交付物。实现：`src/app/delegations.ts`、`src/policy.ts`、`loom/src/client/live/Delegations.tsx`；`tests/delegations.spec.ts` 验证持久化、幂等、范围与消息新鲜度、真实任务／Worker／报告链路、停用及撤权后持有任务、恢复权限前拒绝继续。自动化测试中的模型判断及外部 API 使用替身，真实飞书自主接单质量仍须另行验收。基础规则可在 Loom 独立切换 observe／auto，不将创建回执伪装成群消息。新增 Codex 日报专用的定时／手动触发、项目／会话范围及持续读取用于汇总的独立授权，复用真实任务、受限 Worker 与现有报告交付；实现：`src/app/codex-daily.ts`、`src/codex-delegation.ts`；`tests/codex-daily.spec.ts` 与扩展 `tests/codex-history.spec.ts` 覆盖幂等、日界线、来源过滤和异步撤权，真实验收见 `PERSONAL_ACCEPTANCE.md`。文档评论、CI、通用时钟事件和逐委托执行预算仍未接入。
@@ -98,6 +101,8 @@
 
 - [ ] 明确任务上下文与个人长期记忆的边界，只注入当前工作所需的信息。
 - [ ] 跨任务召回有明确用途和资源权限依据；引用、摘要、搜索索引、缓存和日志纳入同一隐私设计。
+- [x] 个人记忆由闲时的 Dreaming 作业自动核证和沉淀，本人管理已形成的记忆。忙时只登记线索，新任务优先获得算力。验收包括重启去重、全新 Session 复用，以及删除或撤权后旧证据无法重建记忆。[设计决议](LOOM_SUPERAGENT_EXTENSION_DESIGN.md#闲时整理dreaming)
+  - 公司工作台和 Feishu 原生 Worker 已接入本人任务、反馈及人工版本证据。个人范围和每个工作群分开召回，Dreaming 支持闲时去重及权限复核。具体入口、恢复约束及验收见[接入日常工作流](LOOM_SUPERAGENT_EXTENSION_DESIGN.md#接入日常工作流)。
 - [ ] 工具调用在后端检查实际身份、任务授权范围、资源和目的地，不能只依靠提示词。
 - [ ] 保护凭据，优先通过受控工具或凭据代理使用，不将密钥注入模型上下文、产物或日志。
 - [ ] 为执行器限制可接触的文件、服务和工具；独立目录和命令包装不作为完整隔离边界。
@@ -162,7 +167,7 @@
   - 2026-11-11 原生状态 B1 已通过 SQLite／真实 PostgreSQL 契约、两进程 writer 争抢、SIGKILL 恢复及旧进程恢复后拒写，实际 rc.3 运行库亦通过编译后 SessionStore／fork／二次启动验证。实现 `src/dsh-state.ts`、`src/dsh-state/{provider,handle,storage}.ts`；证据 `tests/dsh-state/`、`scripts/smoke-dsh-state.mjs` 和 [B1 记录](work-packages/DSH_STATE_B1.md)。此为会话存储基础，尚未统一公司原生租约、完整元数据／AgentLoop 恢复或设备 Runner，整体计算／状态／环境分离仍未完成。
   - 2026-11-11 B3 首批将公司执行和 SQL native provider 接到同一 Session owner/epoch，补齐发布前工具/推理守卫、输入持久屏障、全局暂停事务校验及实际 AgentHandle 销毁/flush 后的停止回执；SQLite＋真实 PostgreSQL 的公司/持久作业联调与实际 rc.3 idle Agent 生命周期见 [B3 记录](work-packages/DSH_STATE_B3.md)。无旧停止证明的崩溃任务仍挂起，不宣称元数据迁移、完整模型恢复、Runner 或盒子切换完成。
   - 2026-11-12 B4 首批补 SQL KV/workspace 单 owner、环境契约及当前 preset/model 门禁，格式4文本历史冻结导出/dry-run/可续传导入；schema 5 与 metadata 停止后备份/回滚已连接。实际 rc.3 JSONL/JSON→SQL→新 WorkspaceRegistry 进程验证保留原身份/谱系/排序，见 [B4 记录](work-packages/DSH_STATE_B4.md)。附件/旧目录、无停止证明崩溃恢复和完整模型任务仍未完成，盒子与现行配置未切换。
-  - 2026-11-12 B5 首批补有序停机的实际 drain/flush 后接续、原生事件恢复模型选择和终态循环收敛；真实 rc.3 AgentLoop/公司服务的独立进程接续、人工版本、模型选择和不重复交付见 [B5 记录](work-packages/DSH_STATE_B5.md)。真实模型只接触合成记录，飞书为隔离传输；无停止证明的崩溃、结构化附件和生产切换仍保留，整体目标未勾选。
+  - 2026-11-12 B5 首批补有序停机的实际 drain/flush 后接续、原生事件恢复模型选择和终态循环收敛；真实 rc.3 AgentLoop/公司服务的独立进程接续、人工版本、模型选择和不重复交付见 [B5 记录](work-packages/DSH_STATE_B5.md)。2026-11-19 通过隔离 PostgreSQL 启动器再次用 `deepseek-v4.1-flash-1017` 跑 restart/takeover，共 10 次真实模型调用，真实 AgentLoop、preset registry、pi-ai adapter 和 SQL Session provider 均启用，两场景第三次 inspect 均无新增事件或重复交付。真实模型只接触合成记录，飞书为隔离传输；无停止证明的崩溃、结构化附件和生产切换仍保留，整体目标未勾选。
   - 2026-11-12 B6 在同一 Linux AI 盒子落实退出证明/原生前缀接续、file/image 字节归档、完整外置备份、实际角色工具过滤及公司 profile/启动入口；真实历史的隔离分区迁移与空库回滚见 [B6](work-packages/DSH_STATE_B6.md)。全量 1634 项通过。正式 provider 未切换，实际 OAuth/原线程重启交付仍需上线验收；跨宿主/容器认定与任意插件副作用重放不在当前承诺内，整体目标仍不勾选。
   - 2026-11-12 用户授权切换后，盒子已启用 SQL/native 外置公司入口，私有 SSH 工作台和重启持久性通过；修复独立配置目录的 rc.3 子 preset 依赖导入后，真实无 @ 群任务和 Word 原线程交付、附件下载哈希及 R1/R2 内容核对通过。首轮超时保留，域名/OAuth、新版录音与执行中控制复验分开记录，见 [部署记录](SERVER_DEPLOYMENT.md)。
 - [ ] 远程设备执行端具有设备身份认证、连接保护、命令范围、撤销和执行记录。
@@ -207,3 +212,15 @@
 
 - [文章全文及第 8.3、8.4 节](https://www.bestblogs.dev/article/bdcf6ab3ac)
 - [开源研究原型](https://github.com/deepseek-ai/dsh-superagent-prototype)
+
+## 同企业员工自助体验（2026-11-19）
+
+- [x] 飞书 HTTPS 工作台可识别尚未加入原群的员工。每位员工可关联一个本企业自建应用机器人，在自己和机器人共同加入的群中显式选择首个工作空间，再使用群管理添加更多群。产品继续按群校验任务和产物，沿用同一服务的计算容量。入口与边界见 [员工首次接入](EMPLOYEE_ONBOARDING.md)。
+- [x] 运行时、一次性身份关联、重试和重启恢复落实在 `src/state/personal-installations.ts`、`src/state/http.ts`、`scripts/company-employee-runtime.mjs`。SQLite 和隔离 PostgreSQL 的双员工合同测试，以及真实 DSH rc.3 三个工作空间的本机联调均通过。飞书授权、群和事件流在这组测试中采用测试替身。
+- [ ] 真实第二名员工使用自己的机器人完成飞书回调，检查群消息入库，切换自动执行并在原线程收到交付物。企业可用范围和平台审批由飞书管理员维护。
+
+### Friday 的群接入资格（2026-11-20）
+
+- 内测期间，安装管理员和 Friday 的飞书应用管理员可登记其实际加入的群。注册时复核飞书角色及群成员，登记人与群空间绑定；群内任务、资料、运行权限继续独立。见 `src/state/app-group-admins.ts`、`company-groups.ts` 和 [员工接入指南](EMPLOYEE_ONBOARDING.md)。SQLite／PostgreSQL 合同测试和 rc.3 模拟飞书验收覆盖首次登记、拒绝跨群、撤销及重启恢复。
+- [ ] 内测结束后，普通员工可提交 Friday 新群接入申请，由 Friday 所有者审批。审批前不启用监听；通过时重新核验机器人及申请人群成员身份，保留审批记录并支持拒绝与撤回。
+- [ ] 正式开放时允许普通员工自选「申请使用 Friday」或「绑定自己的机器人」，复用已实现的独立机器人安装流程与各群权限。

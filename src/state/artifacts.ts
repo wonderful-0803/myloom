@@ -37,6 +37,7 @@ export interface ArtifactOptions {
   authorize(tx: StateTransaction, actor: string, subject: string, operation: 'read' | 'publish' | 'gc', version?: ArtifactManifest): Promise<void>
   checkSource?(actor: string, subject: string): Promise<void>
   evidence?(tx: StateTransaction, actor: string, subject: string): Promise<ArtifactVersion['recording']>
+  humanRevision?(tx: StateTransaction, manifest: ArtifactManifest): Promise<void>
   requireWorkerBindings?: boolean
 }
 export const artifactVersionId = (subject: string, version: number) => `${subject}/${String(version).padStart(12, '0')}`
@@ -125,6 +126,7 @@ export class DurableArtifacts {
         await tx.put('artifact-version', artifactVersionId(input.subject, manifest.version), manifest, 0, { relation: input.subject })
         await tx.put('artifact-head', input.subject, manifest.version, head?.revision ?? 0)
         await tx.put('command', commandId, { parameters, manifest }, 0)
+        if (manifest.author === 'human') await this.options.humanRevision?.(tx, manifest)
         return manifest
       })
     } finally {

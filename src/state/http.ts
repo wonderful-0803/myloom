@@ -8,7 +8,10 @@ import { LoginRequired, ProductSessions } from './auth.ts'
 import type { StateProduct } from './product.ts'
 import { StateConflict } from './ports.ts'
 import { requireConsoleOrigin } from './operator-login.ts'
+import type { PersonalInstallations } from './personal-installations.ts'
+import type { AppGroupAdmins } from './app-group-admins.ts'
 import type { WorkbenchHttpControl } from './workbench.ts'
+import type { MemoryIdentity, PersonalMemory } from './personal-memory.ts'
 
 export interface WorkspaceDirectory {
   list(actor: string): Promise<unknown>; resolve(actor: string, id?: string): Promise<StateProduct>
@@ -23,7 +26,8 @@ export interface GatewayHttpControl {
   devices(actor: string): Promise<unknown>
   revoke(actor: string, deviceId: string): Promise<unknown>
 }
-export interface ProductHttpOptions { product: StateProduct; sessions: ProductSessions; origin: string; assets: string; development?: boolean; operatorLogin?: boolean; localOperator?: boolean; workspaces?: WorkspaceDirectory; gateway?: GatewayHttpControl; workbench?: WorkbenchHttpControl }
+export interface ProductHttpOptions { product: StateProduct; sessions: ProductSessions; origin: string; assets: string; development?: boolean; admission?: AppGroupAdmins; operatorLogin?: boolean; localOperator?: boolean; workspaces?: WorkspaceDirectory; gateway?: GatewayHttpControl; workbench?: WorkbenchHttpControl; employees?: PersonalInstallations; memory?: PersonalMemory
+  privateProduct?(identity: MemoryIdentity): Promise<StateProduct | undefined> }
 /** Invalid JSON/size, distinct from an unavailable database. */
 class InvalidBody extends Error {}
 function cookie(req: IncomingMessage, name: string): string | undefined {
@@ -46,6 +50,9 @@ export function productHttp(options: ProductHttpOptions) {
   if (options.operatorLogin && options.localOperator) throw new Error('Choose one console mode')
   if (options.operatorLogin || options.localOperator) requireConsoleOrigin(options.origin)
   if (origin.origin !== options.origin || origin.username || origin.password || origin.protocol !== 'https:' && !((options.development || options.operatorLogin || options.localOperator) && origin.hostname === '127.0.0.1' && origin.protocol === 'http:')) throw new Error('Product origin must be explicit HTTPS')
+  if (options.admission && (!options.employees || !options.workspaces)) throw new Error('Shared admission requires the employee portal and workspace directory')
+  if (options.employees && (options.localOperator || options.operatorLogin || origin.protocol !== 'https:')) throw new Error('Employee setup requires verified Feishu HTTPS login')
+  if (options.memory && (options.localOperator || options.operatorLogin)) throw new Error('Personal memory requires portal login')
   const secure = origin.protocol === 'https:', sessionName = secure ? '__Host-loom_session' : 'loom_session', browserName = secure ? '__Host-loom_login' : 'loom_login'
   const setCookie = (name: string, value: string, age: number) => `${name}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${age}${secure ? '; Secure' : ''}`
   const authenticate = (token?: string, csrf?: string, enforceMembership = true) => options.localOperator ? options.sessions.localOperator(csrf) : options.sessions.authenticate(token, csrf, enforceMembership)
@@ -90,16 +97,31 @@ export function productHttp(options: ProductHttpOptions) {
         res.writeHead(303, { location: '/orchestrator/loom/', 'set-cookie': [setCookie(sessionName, value.token, 3600), setCookie(browserName, '', 0)], 'cache-control': 'no-store' }); res.end(); return
       }
       if (!options.operatorLogin && url.pathname === '/auth/callback' && method === 'GET') {
+        const state = url.searchParams.get('state') ?? ''
+        if (options.employees && state.startsWith('employee.')) {
+          const identity = await authenticate(cookie(req, sessionName), undefined, false)
+          try { await options.admission?.require(identity.actor, true); await options.employees.confirm(identity, state, url.searchParams.get('code') ?? '') }
+          catch (error) {
+            const reason = error instanceof StateConflict ? error.message : '应用授权未完成，请检查回调地址、当前飞书账号和应用发布状态。'
+            res.writeHead(302, { location: '/orchestrator/loom/?setup=1&notice=' + encodeURIComponent(reason), 'cache-control': 'no-store' }); res.end(); return
+          }
+          res.writeHead(302, { location: '/orchestrator/loom/?setup=1', 'cache-control': 'no-store' }); res.end(); return
+        }
         const value = await options.sessions.callback(url.searchParams.get('state') ?? '', cookie(req, browserName) ?? '', url.searchParams.get('code') ?? '')
         res.writeHead(302, { location: '/orchestrator/loom/', 'set-cookie': [setCookie(sessionName, value.token, 3600), setCookie(browserName, '', 0)], 'cache-control': 'no-store' }); res.end(); return
       }
       const token = options.localOperator ? undefined : cookie(req, sessionName), write = !['GET', 'HEAD'].includes(method)
       if (write && (req.headers.origin !== options.origin || typeof req.headers['x-loom-csrf'] !== 'string')) throw new AccessDenied('Same-origin verified request required')
-      const identityRoute = url.pathname === '/auth/session' || url.pathname === '/auth/logout' || url.pathname.startsWith('/orchestrator/api/loom/workbench/')
+      const employeeView = url.searchParams.get('installation') === 'mine'
+      if (url.searchParams.has('installation') && (!options.employees || !employeeView || url.searchParams.getAll('installation').length !== 1)) throw new AccessDenied()
+      const shell = url.pathname === '/' || url.pathname === '/orchestrator/loom' || url.pathname.startsWith('/orchestrator/loom/')
+      // New Friday administrators may register their first group before gaining any task ACL.
+      const directoryRoute = !!options.admission && /^\/orchestrator\/api\/loom\/workspaces(?:\/|$)/.test(url.pathname)
+      const identityRoute = directoryRoute || (!!options.employees && (shell || employeeView)) || url.pathname === '/auth/session' || url.pathname === '/auth/logout' || url.pathname.startsWith('/orchestrator/api/loom/workbench/')
       const session = await authenticate(token, write ? String(req.headers['x-loom-csrf']) : undefined, !identityRoute)
       if (url.pathname === '/orchestrator/loom' && method === 'GET') { res.writeHead(308, { location: '/orchestrator/loom/', 'cache-control': 'no-store' }); res.end(); return }
       if (url.pathname === '/' && method === 'GET') { res.writeHead(302, { location: '/orchestrator/loom/', 'cache-control': 'no-store' }); res.end(); return }
-      if (url.pathname === '/auth/session' && method === 'GET') { json(res, 200, session); return }
+      if (url.pathname === '/auth/session' && method === 'GET') { const { actor, tenantKey, csrf, until } = session; json(res, 200, { ...("mode" in session ? { mode: session.mode } : {}), actor, tenantKey, csrf, until }); return }
       if (url.pathname === '/auth/logout' && method === 'POST') {
         await options.sessions.revoke(token!); res.setHeader('set-cookie', setCookie(sessionName, '', 0)); json(res, 200, { loggedOut: true }); return
       }
@@ -108,6 +130,63 @@ export function productHttp(options: ProductHttpOptions) {
         const path = url.pathname.slice(prefix.length).split('/').filter(Boolean).map(decodeURIComponent)
         const requestId = write ? z.string().min(8).max(200).parse(req.headers['idempotency-key']) : 'read'
         if (path[0] === 'workbench') {
+          if (path[1] === 'memory' && options.memory) {
+            if (url.search) throw new AccessDenied('Personal memory uses only the signed-in portal identity')
+            const memory = options.memory
+            if (method === 'GET' && path.length === 2) { json(res, 200, await memory.snapshot(session)); return }
+            if (method === 'POST' && path.length === 3 && path[2] === 'observations') { json(res, 200, await memory.observe(session, await body(req))); return }
+            if (method === 'POST' && path.length === 3 && path[2] === 'tasks') { json(res, 200, await memory.submit(session, await body(req), requestId)); return }
+            if (method === 'POST' && path.length === 3 && path[2] === 'direct' && options.privateProduct) {
+              const { enabled } = z.object({ enabled: z.boolean() }).strict().parse(await body(req))
+              json(res, 200, await memory.directSetting(session, enabled)); return
+            }
+            if (options.privateProduct && path[2] === 'direct-tasks') {
+              const product = await options.privateProduct(session), id = path[3]
+              if (method === 'GET' && !id) {
+                const tasks = product ? (await product.snapshot(session.actor)).tasks : []
+                json(res, 200, { tasks }); return
+              }
+              if (!product || !id || !/^[a-f0-9]{16,64}$/.test(id)) throw new AccessDenied('Private Feishu task is unavailable')
+              if (path.length === 4 && method === 'GET') { json(res, 200, await product.progress(session.actor, id)); return }
+              if (path.length === 5 && path[4] === 'artifact' && ['GET', 'PUT'].includes(method)) {
+                json(res, 200, await product.handle(session.actor, method, ['artifacts', id], {}, write ? await body(req) : undefined, requestId)); return
+              }
+              if (path.length === 5 && path[4] === 'artifact-file' && method === 'GET') {
+                const file = await product.handle(session.actor, 'GET', ['artifacts', id, 'export'], {}, undefined, requestId) as { content: string; mediaType: string; filename: string }
+                await authenticate(token, undefined, false)
+                res.writeHead(200, { 'content-type': file.mediaType, 'content-disposition': 'attachment; filename="feishu-result"; filename*=UTF-8\'\'' + encodeURIComponent(file.filename), 'cache-control': 'no-store' })
+                res.end(Buffer.from(file.content, 'base64')); return
+              }
+              if (path.length === 5 && path[4] === 'control' && method === 'POST') {
+                json(res, 200, await product.handle(session.actor, 'POST', ['tasks', id, 'control'], {}, await body(req), requestId)); return
+              }
+            }
+            if (method === 'POST' && path.length === 4 && path[2] === 'entries') { json(res, 200, await memory.change(session, path[3]!, await body(req))); return }
+            if (method === 'GET' && path.length === 4 && path[2] === 'tasks') { json(res, 200, await memory.result(session, path[3]!)); return }
+            if (method === 'GET' && path.length === 5 && path[2] === 'tasks' && path[4] === 'download') {
+              const file = await memory.document(session, path[3]!)
+              await authenticate(token, undefined, false)
+              res.writeHead(200, { 'content-type': file.metadata.mediaType, 'content-disposition': 'attachment; filename="personal-task.docx"', 'cache-control': 'no-store' })
+              res.end(file.bytes); return
+            }
+            json(res, 404, { error: 'Not found' }); return
+          }
+          if (path[1] === 'personal' && options.employees && path.length === 3) {
+            const service = options.employees
+            if (method === 'GET' && path[2] === 'status') { const personal = await service.status(session)
+              const shared = options.workspaces ? await options.workspaces.list(session.actor) as { groups: {spaceId: string}[]; admissionRole?: string } : { groups: [] }
+              json(res, 200, { ...personal, sharedSpaceId: shared.groups[0]?.spaceId, admissionRole: shared.admissionRole }); return }
+            if (method === 'POST' && path[2] === 'dismiss-guide') {
+              z.object({}).strict().parse(await body(req))
+              json(res, 200, await service.dismissGuide(session)); return
+            }
+            if (['bind','activate','chats'].includes(path[2]!)) await options.admission?.require(session.actor, write)
+            if (method === 'POST' && path[2] === 'bind') { json(res, 200, await service.begin(session, await body(req))); return }
+            if (method === 'GET' && path[2] === 'chats') { json(res, 200, await service.chats(session)); return }
+            if (method === 'POST' && path[2] === 'activate') { json(res, 200, await service.activate(session, await body(req))); return }
+            json(res, 404, { error: 'Not found' }); return
+          }
+          if (employeeView && !['capabilities','quick-create'].includes(path[1] ?? '')) throw new AccessDenied()
           if (!options.workbench) { json(res, 404, { error: 'Not found' }); return }
           if (method === 'GET' && path[1] === 'status' && path.length === 2) { json(res, 200, await options.workbench.status(session.actor)); return }
           if (method === 'GET' && path[1] === 'capabilities' && path.length === 2) { json(res, 200, await options.workbench.capabilities(session.actor)); return }
@@ -116,47 +195,53 @@ export function productHttp(options: ProductHttpOptions) {
           if (method === 'POST' && path[1] === 'bind' && path.length === 2) { json(res, 200, await options.workbench.bind(session.actor, await body(req))); return }
           json(res, 404, { error: 'Not found' }); return
         }
-        if (options.workspaces && path[0] === 'workspaces') {
+        const selected = employeeView ? await options.employees!.directory(session) : { actor: session.actor, workspaces: options.workspaces }
+        const { actor, workspaces } = selected
+        if (workspaces && path[0] === 'workspaces') {
           let value
-          if (method === 'GET' && path.length === 1) value = await options.workspaces.list(session.actor)
-          else if (method === 'GET' && path[1] === 'chats' && path.length === 2) value = await options.workspaces.chats(session.actor)
-          else if (method === 'GET' && path[1] === 'members' && path.length === 2) value = await options.workspaces.members(session.actor, url.searchParams.get('chatId') ?? '')
-          else if (method === 'POST' && path.length === 1) value = await options.workspaces.create(session.actor, await body(req))
-          else if (method === 'POST' && path.length === 3 && path[2] === 'retry') { z.object({}).strict().parse(await body(req)); value = await options.workspaces.retry(session.actor, path[1]!) }
+          if (employeeView && options.admission && !(method === 'GET' && path.length === 1)) await options.admission.require(session.actor, write)
+          if (method === 'GET' && path.length === 1) {
+            value = await workspaces.list(actor)
+            if (employeeView && options.admission && await options.admission.role(session.actor) !== 'administrator') value = { ...value as object, canManage: false }
+          }
+          else if (method === 'GET' && path[1] === 'chats' && path.length === 2) value = await workspaces.chats(actor)
+          else if (method === 'GET' && path[1] === 'members' && path.length === 2) value = await workspaces.members(actor, url.searchParams.get('chatId') ?? '')
+          else if (method === 'POST' && path.length === 1) value = await workspaces.create(actor, await body(req))
+          else if (method === 'POST' && path.length === 3 && path[2] === 'retry') { z.object({}).strict().parse(await body(req)); value = await workspaces.retry(actor, path[1]!) }
           else { json(res, 404, { error: 'Not found' }); return }
-          await authenticate(token); json(res, 200, value); return
+          await authenticate(token, undefined, !employeeView && !directoryRoute); json(res, 200, value); return
         }
         if (url.searchParams.getAll('workspace').length > 1) throw new AccessDenied('Ambiguous workspace selection')
         const workspace = url.searchParams.get('workspace') ?? undefined
         if (workspace) z.uuid().parse(workspace)
-        const product = options.workspaces ? await options.workspaces.resolve(session.actor, workspace) : options.product
-        const gateway = options.workspaces?.gateway ? await options.workspaces.gateway(session.actor, workspace) : options.gateway
+        const product = workspaces ? await workspaces.resolve(actor, workspace) : options.product
+        const gateway = workspaces?.gateway ? await workspaces.gateway(actor, workspace) : employeeView ? undefined : options.gateway
         if (gateway && path[0] === 'gateway') {
-          if (method === 'GET' && path.length === 2 && path[1] === 'info') { json(res, 200, await gateway.info(session.actor)); return }
-          if (method === 'POST' && path.length === 2 && path[1] === 'pair') { json(res, 200, await gateway.pair(session.actor, await body(req))); return }
-          if (method === 'POST' && path.length === 2 && path[1] === 'register') { json(res, 200, await gateway.register(session.actor, await body(req))); return }
-          if (method === 'GET' && path.length === 2 && path[1] === 'devices') { json(res, 200, await gateway.devices(session.actor)); return }
-          if (method === 'POST' && path.length === 4 && path[1] === 'devices' && path[3] === 'revoke') { json(res, 200, await gateway.revoke(session.actor, path[2]!)); return }
+          if (method === 'GET' && path.length === 2 && path[1] === 'info') { json(res, 200, await gateway.info(actor)); return }
+          if (method === 'POST' && path.length === 2 && path[1] === 'pair') { json(res, 200, await gateway.pair(actor, await body(req))); return }
+          if (method === 'POST' && path.length === 2 && path[1] === 'register') { json(res, 200, await gateway.register(actor, await body(req))); return }
+          if (method === 'GET' && path.length === 2 && path[1] === 'devices') { json(res, 200, await gateway.devices(actor)); return }
+          if (method === 'POST' && path.length === 4 && path[1] === 'devices' && path[3] === 'revoke') { json(res, 200, await gateway.revoke(actor, path[2]!)); return }
           json(res, 404, { error: 'Not found' }); return
         }
         if (path[0] === 'artifacts' && path[1] && path[2] === 'download' && method === 'GET') {
           const version = url.searchParams.has('version') ? z.coerce.number().int().positive().parse(url.searchParams.get('version')) : undefined
-          const result = await product.options.artifacts.read(session.actor, path[1], version, true)
-          await authenticate(token)
-          await product.options.store.transaction(product.options.scope, tx => product.options.access.artifact(tx, session.actor, path[1]!, 'read', result.manifest))
+          const result = await product.options.artifacts.read(actor, path[1], version, true)
+          await authenticate(token, undefined, !employeeView)
+          await product.options.store.transaction(product.options.scope, tx => product.options.access.artifact(tx, actor, path[1]!, 'read', result.manifest))
           res.writeHead(200, { 'content-type': result.manifest.file?.mediaType ?? 'text/plain; charset=utf-8', 'cache-control': 'no-store',
             'content-disposition': `attachment; filename="result.${result.manifest.file ? 'docx' : 'txt'}"; filename*=UTF-8''${encodeURIComponent(result.manifest.filename ?? 'result.txt')}` })
           res.end(result.bytes); return
         }
-        const result = await product.handle(session.actor, method, path, Object.fromEntries(url.searchParams), write ? await body(req) : undefined, requestId)
+        const result = await product.handle(actor, method, path, Object.fromEntries(url.searchParams), write ? await body(req) : undefined, requestId)
         json(res, 200, result); return
       }
       if (url.pathname.startsWith('/orchestrator/loom') && ['GET', 'HEAD'].includes(method)) {
         const asset = url.pathname.slice('/orchestrator/loom'.length).replace(/^\//, '') || 'index.html'
-        if (asset !== 'index.html' && !/^assets\/[a-zA-Z0-9_.-]+\.(js|css)$/.test(asset)) { json(res, 404, { error: 'Not found' }); return }
+        if (asset !== 'index.html' && !/^assets\/[a-zA-Z0-9_.-]+\.(js|css|png)$/.test(asset)) { json(res, 404, { error: 'Not found' }); return }
         let bytes = await readFile(join(options.assets, asset))
-        if (asset === 'index.html') bytes = Buffer.from(bytes.toString('utf8').replace('<head>', `<head><meta name="loom-product-server" content="1">${options.workspaces ? '<meta name="loom-multiple-groups" content="1">' : ''}`))
-        res.writeHead(200, { 'content-type': asset.endsWith('.js') ? 'text/javascript; charset=utf-8' : asset.endsWith('.css') ? 'text/css; charset=utf-8' : 'text/html; charset=utf-8',
+        if (asset === 'index.html') bytes = Buffer.from(bytes.toString('utf8').replace('<head>', `<head><meta name="loom-product-server" content="1">${options.employees ? '<meta name="loom-employee-setup" content="1">' : ''}${options.workspaces ? '<meta name="loom-multiple-groups" content="1">' : ''}${options.memory ? '<meta name="loom-personal-memory" content="1">' : ''}`))
+        res.writeHead(200, { 'content-type': asset.endsWith('.png') ? 'image/png' : asset.endsWith('.js') ? 'text/javascript; charset=utf-8' : asset.endsWith('.css') ? 'text/css; charset=utf-8' : 'text/html; charset=utf-8',
           'cache-control': 'no-store', 'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'self'" })
         res.end(method === 'HEAD' ? undefined : bytes); return
       }
@@ -180,7 +265,7 @@ export function productHttp(options: ProductHttpOptions) {
         if ((req.headers.accept ?? '').includes('text/html') && req.method === 'GET') { res.writeHead(302, { location: '/auth/login', 'cache-control': 'no-store' }); res.end(); return }
         json(res, 401, { error: '请登录飞书并确认当前授权。', login: '/auth/login' }); return
       }
-      if (error instanceof AccessDenied) { json(res, 403, { error: '当前身份或操作未获授权，请核对应用和主人范围。' }); return }
+      if (error instanceof AccessDenied) { json(res, 403, { error: '当前身份或操作未获授权，请核对应用和任务授权成员范围。' }); return }
       json(res, error instanceof StateConflict ? 409 : error instanceof z.ZodError || error instanceof InvalidBody || error instanceof URIError ? 400 : 503,
         { error: error instanceof StateConflict ? error.message : error instanceof z.ZodError ? '请求参数不完整或无效。' : '服务暂不可用，请稍后重试。' })
     }

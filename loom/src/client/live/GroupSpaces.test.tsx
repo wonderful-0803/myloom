@@ -18,24 +18,81 @@ const directory = { groups: [{ spaceId: id, chatId: 'oc_a', name: 'Group A', ena
 it('keeps the personal and single-group application free of multi-group requests', async () => {
   meta.remove(); await act(async () => root.render(<GroupSpaces />)); expect(api).not.toHaveBeenCalled(); expect(host.textContent).toBe('');
 });
-it('requires verified group members and retains the administrator before explicit registration', async () => {
+it('loads the directory only on the workspace page once a group is selected', async () => {
+  vi.mocked(api).mockResolvedValue(directory);
+  await act(async () => root.render(<GroupSpaces visible={false} />));
+  expect(host.textContent).toBe(''); expect(api).not.toHaveBeenCalled();
+  await act(async () => root.render(<GroupSpaces visible />));
+  expect(host.querySelector('select')?.value).toBe(id);
+  expect(vi.mocked(api).mock.calls.map(call => call[0])).toEqual(['/workspaces']);
+  await act(async () => root.render(<GroupSpaces visible={false} />));
+  expect(host.querySelector('select')).toBeNull();
+});
+async function setChat(value: string) {
+  if (button('手动输入')) await act(async () => button('手动输入').click());
+  const input = host.querySelector<HTMLInputElement>('input[list], input[placeholder]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input,value);
+    input.dispatchEvent(new Event('input',{bubbles:true}));
+  });
+}
+it('submits one admission action with safe defaults and holds the request ID across retries', async () => {
   vi.mocked(api).mockImplementation(async (path, method) => {
-    if (path === '/workspaces') { if (method === 'POST') throw Error('Explicit fixture refusal'); return directory as never; }
-    if (path === '/workspaces/chats') return { chats: [{ chatId: 'oc_b', name: 'Group B' }] } as never;
-    return { members: [{ id: 'ou_owner', name: 'Owner' }, { id: 'ou_b', name: 'B' }] } as never;
+    if (method === 'POST') throw Error('核验未完成');
+    if (path === '/workspaces/chats') return {chats:[]} as never;
+    return directory as never;
   });
   await act(async () => root.render(<GroupSpaces />)); await act(async () => button('管理接入群').click());
-  expect(button('确认接入这个群').disabled).toBe(true);
-  await act(async () => button('读取机器人已加入的群').click());
-  const select = host.querySelector<HTMLSelectElement>('select[aria-label="目标群"]')!;
-  await act(async () => { Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(select, 'oc_b'); select.dispatchEvent(new Event('change', { bubbles: true })); });
-  await act(async () => button('核验群并选择主人').click());
-  const checks = host.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'); expect(checks[0]!.checked).toBe(true); expect(checks[0]!.disabled).toBe(true); expect(checks[1]!.checked).toBe(false);
-  await act(async () => checks[1]!.click()); await act(async () => button('确认接入这个群').click());
-  expect(api).toHaveBeenCalledWith('/workspaces', 'POST', expect.objectContaining({ chatId: 'oc_b', masters: ['ou_owner', 'ou_b'], mode: 'observe', requestId: expect.any(String) }));
-  expect(host.querySelector('[role="alert"]')?.textContent).toBe('Explicit fixture refusal');
+  expect(button('一键接入工作群').disabled).toBe(true);
+  await setChat('演示群');
+  await act(async () => button('一键接入工作群').click());
+  const first = vi.mocked(api).mock.calls.find(call => call[1] === 'POST')!;
+  expect(first[2]).toEqual({reference:'演示群',mode:'observe',requestId:expect.any(String)});
+  await act(async () => button('一键接入工作群').click());
+  expect(api).toHaveBeenLastCalledWith(...first);
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('核验未完成');
+  expect(vi.mocked(api).mock.calls.some(call => call[0].includes('/members'))).toBe(false);
+});
+it('explains modes on click and sends only explicitly selected additional members', async () => {
+  vi.mocked(api).mockImplementation(async (path,method) => {
+    if (method === 'POST') throw Error('登记未完成');
+    if (path === '/workspaces/chats') return {chats:[]} as never;
+    if (path.includes('/members')) return {chatId:'oc_b',members:[{id:'ou_owner'},{id:'ou_b'}]} as never;
+    return {...directory,canBrowseChats:false} as never;
+  });
+  await act(async () => root.render(<GroupSpaces onboarding />));
+  await setChat('体验群');
+  const help = host.querySelector<HTMLButtonElement>('[aria-label="查看处理方式说明"]')!;
+  await act(async () => help.click()); expect(help.getAttribute('aria-expanded')).toBe('true');
+  expect(host.textContent).toContain('汇总数据');
+  await act(async () => host.querySelector<HTMLInputElement>('input[value="auto"]')!.click());
+  await act(async () => button('选择其他成员').click());
+  const checks = host.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+  expect(checks[0]!.disabled).toBe(true); expect(checks[1]!.checked).toBe(false);
+  await act(async () => checks[1]!.click());
+  await act(async () => button('一键接入工作群').click());
+  expect(api).toHaveBeenLastCalledWith('/workspaces','POST',{ chatId:'oc_b',masters:['ou_owner','ou_b'],mode:'auto',requestId:expect.any(String) });
+  await setChat('另一个群'); expect(host.querySelector('input[type=checkbox]')).toBeNull();
 });
 it('hides group registration from non-administrators', async () => {
   vi.mocked(api).mockResolvedValue({ ...directory, canManage: false }); await act(async () => root.render(<GroupSpaces />));
   expect([...host.querySelectorAll('button')].some(item => item.textContent === '管理接入群')).toBe(false);
+});
+
+it('loads the candidate list on opening and sends the ID of the explicitly chosen group, including duplicate names', async () => {
+  vi.mocked(api).mockImplementation(async (path, method) => {
+    if (method === 'POST') throw Error('测试结束');
+    if (path === '/workspaces/chats') return {chats:[{name:'产品群',chatId:'oc_b'},{name:'产品群',chatId:'oc_c'}]} as never;
+    return directory as never;
+  });
+  await act(async () => root.render(<GroupSpaces onboarding />));
+  const select = host.querySelector<HTMLSelectElement>('.lv-picker select')!;
+  expect(select.options).toHaveLength(3); expect(select.value).toBe('');
+  expect(select.options[2]?.textContent).toContain('oc_c');
+  await act(async () => {select.value='oc_c'; select.dispatchEvent(new Event('change',{bubbles:true}));});
+  expect(vi.mocked(api).mock.calls.some(row=>row[1]==='POST')).toBe(false);
+  await act(async () => button('一键接入工作群').click());
+  expect(api).toHaveBeenLastCalledWith('/workspaces','POST',{reference:'oc_c',mode:'observe',requestId:expect.any(String)});
+  await act(async () => button('刷新群列表').click());
+  expect(select.value).toBe(''); expect(button('一键接入工作群').disabled).toBe(true);
 });

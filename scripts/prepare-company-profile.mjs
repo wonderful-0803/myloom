@@ -6,7 +6,7 @@ import { readFile, lstat, realpath, open } from 'node:fs/promises'
 import { dirname, isAbsolute, join, resolve, relative } from 'node:path'
 import { pathToFileURL, fileURLToPath } from 'node:url'
 import { createHash } from 'node:crypto'
-import { profileModules, verifyProfileImports } from './company-profile-modules.mjs'
+import { harnessVersion, profileModules, verifyProfileImports } from './company-profile-modules.mjs'
 
 const { values } = parseArgs({ options: { config: { type: 'string' }, effective: { type: 'string' }, output: { type: 'string' }, contract: { type: 'string' }, help: { type: 'boolean' } } })
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
@@ -33,8 +33,7 @@ async function main() {
   if (values.output === values.contract || config.nativeState !== 'external' || !isAbsolute(config.harnessRoot ?? '') || !isAbsolute(config.attachmentHome ?? '') || !isAbsolute(config.scratch ?? '')) throw Error('External native state and explicit persistent attachment/scratch/Harness paths required')
   const rel = relative(config.scratch, config.attachmentHome)
   if (rel === '' || !rel.startsWith('../')) throw Error('Persistent attachments cannot live in scratch')
-  const manifest = JSON.parse(await readFile(join(config.harnessRoot, 'package.json'), 'utf8'))
-  if (manifest.name !== '@deepseek-ai/dsh' || manifest.version !== '0.2.1-rc.3') throw Error('Pinned Harness rc.3 required')
+  const version = await harnessVersion(config.harnessRoot)
   const require = createRequire(join(config.harnessRoot, 'package.json'))
   const { entryListSchema } = await import(pathToFileURL(require.resolve('@deepseek-ai/cordis-plugin-include')).href)
   const yaml = require('js-yaml'), rows = yaml.load(original, { schema: entryListSchema })
@@ -55,7 +54,7 @@ async function main() {
   if (!presets['dsh-superagent-worker'] || !presets['dsh-superagent-router']) throw Error('Company roles must exist')
   const models = Object.entries(get('llm-pi-ai').config.providers ?? {}).flatMap(([provider, value]) => (value.models ?? []).map(model => ({ provider, model: model.id })))
   if (!models.length || models.length > 100 || models.some(model => typeof model.model !== 'string')) throw Error('Explicit bounded model catalogue required')
-  const environment = { harnessVersion: manifest.version, profileRevision: digest(original), presets, models }
+  const environment = { harnessVersion: version, profileRevision: digest(original), presets, models }
   const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
   for (const id of ['loom-native-state', 'loom-native-metadata', 'loom-company-entry']) if (rows.some(row => row.id === id)) throw Error('Profile already converted')
   rows.push({ id: 'loom-native-state', name: join(root, 'lib/dsh-state.js'), config: { tenantId: config.tenantId, spaceId: config.spaceId, databaseUrlEnv: config.databaseUrlEnv } },
@@ -64,9 +63,9 @@ async function main() {
   // rc.3's root import override does not cover the children of Agent presets.
   // Keep private profiles outside the release while pinning their nested imports to it.
   await profileModules(values.output, root, true)
-  await verifyProfileImports(rows, values.output, config.harnessRoot)
+  await verifyProfileImports(rows, values.output, config.harnessRoot, environment)
   // The profile refers to its separately pinned contract. A partial preparation cannot start a fallback service.
   await save(values.contract, environment); await save(values.output, rows)
-  console.log(JSON.stringify({ prepared: true, harnessVersion: manifest.version, presets: Object.keys(presets).length, models: models.length, nativeState: 'external', servicesStarted: false, credentialsCopied: false }))
+  console.log(JSON.stringify({ prepared: true, harnessVersion: version, presets: Object.keys(presets).length, models: models.length, nativeState: 'external', servicesStarted: false, credentialsCopied: false }))
 }
 await main().catch(() => { console.error('Company profile preparation failed. Check explicit private paths, pinned version, effective entry IDs and unused outputs. No service was changed.'); process.exitCode = 1 })

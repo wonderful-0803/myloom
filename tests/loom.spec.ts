@@ -2,6 +2,7 @@ import { beforeEach, afterEach, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { startRuntime, feishu, MEMBER, type Host } from './fixtures/host.ts'
+import { validateDocx } from '../src/state/docx.ts'
 import { KV } from '../src/kv.ts'
 import { Commands } from '../src/infra/commands.ts'
 
@@ -17,6 +18,34 @@ async function ready() {
   await h.runTool(value.sessionId, 'orchestrator_report', { state: 'ready', summary: '已完成 R1。' })
   return value
 }
+it('registers the writing plugin on a personal worker and retains its role after completion', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('copy-specialist', '为发布活动写一段文案。'))
+  expect(await h.runTool(sessionId, 'loom_review_copy', { draft: '你好🌎[待填]', character_limit: 4 }))
+    .toMatchObject({ characters: 7, excess: 3, placeholders: ['[待填]'] })
+  const review = await h.runTool(sessionId, 'loom_review_copy', { draft: '首先明确抓手，其次全链路赋能，此外形成闭环。' })
+  expect(review.hints).toHaveLength(2)
+  await expect(h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: '以下是为您准备的活动通知。' })).rejects.toThrow('正文')
+  await expect(h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: '下午三点开会。\n经 loom_review_copy 自查，共八字。' })).rejects.toThrow('写作说明')
+  await expect(h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: '周五开会。\n说明：正文只用了触发消息里的材料。' })).rejects.toThrow('写作说明')
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: '周五下午三点，我们在二楼会议室试用新版工作台。请带上电脑。' })
+  const view = await h.api('GET', 'loom')
+  expect(view.body.tasks).toEqual([expect.objectContaining({ id: ticket.id, completed: true, specialist: { id: 'writing', label: '文案写作', assigned: true } })])
+})
+it('flags repetitive prose and comparable lists without rejecting a detailed report', async () => {
+  const { sessionId } = await h.acceptedTicket(feishu('copy-structure', '写详细的试点工作总结，保留每项的负责人和截止日期。'))
+  const paragraph = '试点已完成。' + '本批次的验证范围包括文档生成、版本回读与按任务控制的交付。'.repeat(7)
+  const draft = [paragraph, paragraph, '- 文档：小周，截止：周三\n- 回读：小陈，截止：周四\n- 归档：小林，截止：周五'].join('\n\n')
+  expect(await h.runTool(sessionId, 'loom_review_copy', { draft })).toMatchObject({
+    hints: [expect.stringContaining('每段一个结论'), expect.stringContaining('段落重复'), expect.stringContaining('同一张表')],
+  })
+  const table = '|事项|负责人|截止日期|\n|---|---|---|\n|文档|小周|周三|\n|回读|小陈|周四|\n|归档|小林|周五|'
+  const malformed = table.replace('|---|---|---|\n', '')
+  expect(await h.runTool(sessionId, 'loom_review_copy', { draft: malformed })).toMatchObject({ hints: [expect.stringContaining('分隔行')] })
+  await expect(h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: malformed })).rejects.toThrow('分隔行')
+  expect(await h.runTool(sessionId, 'loom_review_copy', { draft: table })).toMatchObject({ hints: [], excess: null })
+  expect(await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: '试点已完成。\n\n' + paragraph + '\n\n' + table }))
+    .toMatchObject({ reported: true })
+})
 it('serves the real owner snapshot and report without creating work or disclosing configuration paths', async () => {
   const { ticket } = await ready(), before = h.runtime.store.tickets.list()
   const response = await h.api('GET', 'loom')
@@ -25,7 +54,10 @@ it('serves the real owner snapshot and report without creating work or disclosin
   expect(response.body.artifacts).toEqual([expect.objectContaining({ subject: ticket.id, version: 1, body: '已完成 R1。' })])
   expect(h.runtime.store.tickets.list()).toEqual(before)
   expect(JSON.stringify(response.body)).not.toMatch(/smtpCli|mailCli|stateDir|appSecret|apiKey/)
-  expect(await h.api('GET', `loom/artifacts/${ticket.id}/export?version=1`)).toMatchObject({ status: 200, body: { filename: 'result.txt', content: expect.stringContaining('已完成 R1。') } })
+  const exported = await h.api('GET', `loom/artifacts/${ticket.id}/export?version=1`)
+  expect(exported).toMatchObject({ status: 200, body: { filename: expect.stringMatching(/\.docx$/i) } })
+  if (typeof exported.body.content !== 'string') throw Error('Expected base64 attachment')
+  validateDocx(Buffer.from(exported.body.content, 'base64'))
   expect(await h.api('POST', `loom/tasks/${ticket.id}/control`, { action: 'pause', revision: 0, owner: 'ou_intruder' })).toMatchObject({ status: 400 })
 })
 it('requires drained takeover, preserves the original and rejects stale owner edits through the HTTP adapter', async () => {

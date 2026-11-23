@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { SqlSessionPersistence } from '../../src/dsh-state/provider.ts'
 import { SqlKvBackend, unitLeaseId, unitRecordId } from '../../src/dsh-state/metadata.ts'
+import { migrateHarnessVersion, pinEnvironment } from '../../src/dsh-state/catalog.ts'
 import { hash } from '../../src/state/hash.ts'
 import { metadataFixture, testURL, descriptor, contract } from './fixtures/metadata.ts'
 import { apply as mountMetadata } from '../../src/dsh-metadata.ts'
@@ -13,6 +14,21 @@ import type { StateStore } from '../../src/state/ports.ts'
 const closes: (() => Promise<unknown>)[] = []
 afterEach(async () => { for (const close of closes.splice(0).reverse()) await close() })
 for (const dialect of ['sqlite', 'postgres'] as const) (dialect === 'postgres' && !testURL ? describe.skip : describe)(`native KV: ${dialect}`, () => {
+  it('updates only the reviewed offline Harness pin, supports retry and rollback, and fences live metadata', async () => {
+    const f = await metadataFixture(dialect); closes.push(f.close)
+    const unit = await f.backend.kv.open(descriptor)
+    const next = { ...contract, harnessVersion: '0.2.1-rc.5' as const }
+    const migrate = () => f.store.transaction(f.scope, tx => migrateHarnessVersion(tx, contract, next.harnessVersion))
+    await expect(migrate()).rejects.toThrow('Stop active compute')
+    await unit.close()
+    await expect(f.store.transaction(f.scope, tx => migrateHarnessVersion(tx, { ...contract, models: [] }, next.harnessVersion))).rejects.toThrow('reviewed source')
+    await migrate(); await migrate()
+    const row = await f.store.transaction(f.scope, tx => tx.get('grant', 'native-environment'))
+    expect(row).toMatchObject({ revision: 2, value: next })
+    await expect(f.store.transaction(f.scope, tx => pinEnvironment(tx, contract))).rejects.toThrow('differs')
+    await f.store.transaction(f.scope, tx => migrateHarnessVersion(tx, next, contract.harnessVersion))
+    await f.store.transaction(f.scope, tx => pinEnvironment(tx, contract))
+  })
   it('mounts the real storage facet and rejects changed runtime preset composition or model before inference', async () => {
     const f = await metadataFixture(dialect); closes.push(f.close)
     const root = new Context(), provider = new SqlSessionPersistence(root, f)

@@ -1,8 +1,9 @@
+import { AssignedWorker } from './WorkerTeam';
 import React, { useEffect, useRef, useState } from 'react';
 import type { LoomArtifact, LoomMail, LoomTask } from '../../../../src/app/loom-types';
 import { Markdown } from '../components/Markdown';
-import { api, controlName, enc, mailName, message, taskState, when } from './api';
-import { useTaskDelivery, useWorkspace, type TaskDelivery } from './context';
+import { controlName, enc, mailName, message, taskState, when } from './api';
+import { useTaskDelivery, useWorkspace, useWorkspaceRequest, type TaskDelivery } from './context';
 import { Delivery } from './Delivery';
 import { Progress } from './Progress';
 import { Alert, Facts, Pill, Sheet } from './ui';
@@ -14,13 +15,14 @@ export type MailResult = { message: string; proposal?: LoomMail };
 
 function TaskDeliveryBlock({ task, version }: { task: LoomTask; version?: number }) {
   const { data, locked, refresh } = useWorkspace();
+  const requestApi = useWorkspaceRequest();
   const shared = data.workspace?.mode === 'group';
   const [delivery, setDelivery] = useTaskDelivery(shared ? undefined : task.id);
   if (shared) return <section className="lv-block"><h3>交付方式</h3><p>报告定稿自动回到本群原线程。</p>
     <ul className="lv-receipts">{data.resultDeliveries.filter(receipt => receipt.ticketId === task.id).map(receipt => <li key={receipt.id}>v{receipt.version} · {receipt.status} · {receipt.destination}</li>)}</ul></section>;
   if (!delivery) return null;
   const update = async (path: string, method: string, body: unknown, done: (next: TaskDelivery) => void) => {
-    const next = await api<TaskDelivery>(path, method, body);
+    const next = await requestApi<TaskDelivery>(path, method, body);
     setDelivery(next); done(next); await refresh();
   };
   return <section className="lv-block">
@@ -33,23 +35,25 @@ function TaskDeliveryBlock({ task, version }: { task: LoomTask; version?: number
 
 /** Task drawer: state and controls first, then live progress, then the report and its delivery. */
 export function TaskSheet({ task, onClose }: { task: LoomTask; onClose: () => void }) {
-  const { data, locked, run, openDoc } = useWorkspace();
+  const { data, locked, run, openDoc, originLabel } = useWorkspace();
+  const requestApi = useWorkspaceRequest();
   const state = taskState(task, data.paused);
   const report = data.artifacts.find(a => a.subject === task.id);
   const control = (action: Control) => run(async () => {
-    await api(`/tasks/${enc(task.id)}/control`, 'POST', { action, revision: task.control.revision });
+    await requestApi(`/tasks/${enc(task.id)}/control`, 'POST', { action, revision: task.control.revision });
     return '操作已记录，请以当前控制状态为准。';
   });
   const buttons: [Control, string, boolean][] = task.control.mode === 'agent' ? [['pause', '暂停', false], ['takeover', '接管', false]]
     : task.control.mode === 'paused' ? [['resume', '继续', true]] : task.control.mode === 'human' ? [['return', '交还助手', true]] : [];
-  return <Sheet title={task.title} eyebrow={<Pill tone={state.tone}>{state.label}</Pill>} onClose={onClose}
+  return <Sheet title={task.title} eyebrow={<>{originLabel && <span className="lv-origin">{originLabel}</span>} <Pill tone={state.tone}>{state.label}</Pill></>} onClose={onClose}
     actions={<>
       {buttons.map(([action, label, primary]) => <button key={action} type="button" className={'lv-btn' + (primary ? ' is-primary' : '')} disabled={locked} onClick={() => void control(action)}>{label}</button>)}
       {task.status === 'blocked' && data.workspace?.scopeFixed && data.workspace.canManage && <button type="button" className="lv-btn" disabled={locked}
-        onClick={() => void run(async () => { await api(`/tasks/${enc(task.id)}/recovery`, 'POST', {}); return '已检查恢复条件；请查看执行进展。'; })}>检查恢复</button>}
+        onClick={() => void run(async () => { await requestApi(`/tasks/${enc(task.id)}/recovery`, 'POST', {}); return '已检查恢复条件；请查看执行进展。'; })}>检查恢复</button>}
       <span className="lv-grow" />
       {report && <button type="button" className="lv-btn" onClick={() => openDoc(task.id)}>打开报告</button>}
     </>}>
+    {task.specialist && <AssignedWorker worker={task.specialist} />}
     {task.description && task.description !== task.title && <p className="lv-lede">{task.description}</p>}
     <Facts items={[['控制', controlName[task.control.mode]], ['在途操作', task.control.pending], ['创建', when(task.createdAt)], ['更新', when(task.updatedAt)]]} />
     <p className="lv-fine">暂停和接管只作用于这个任务。接管完成后可以编辑已保存的报告，交还后助手从现有成果继续。</p>
@@ -61,14 +65,15 @@ export function TaskSheet({ task, onClose }: { task: LoomTask; onClose: () => vo
 
 /** Document drawer for a task report or quiet draft: read, edit as a new version, export, confirm, mail. */
 export function DocSheet({ subject, version, onClose, onMail }: { subject: string; version?: number; onClose: () => void; onMail: (result: MailResult) => void }) {
-  const { data, locked, run, openDoc } = useWorkspace();
+  const { data, locked, run, openDoc, originLabel } = useWorkspace();
+  const requestApi = useWorkspaceRequest();
   const [doc, setDoc] = useState<Doc | null>(null), [error, setError] = useState('');
   const [draft, setDraft] = useState<string | null>(null), [file, setFile] = useState('');
   const request = useRef(0);
   const load = async (at?: number) => {
     const id = ++request.current;
     try {
-      const value = await api<Doc>(`/artifacts/${enc(subject)}${at ? `?version=${at}` : ''}`);
+      const value = await requestApi<Doc>(`/artifacts/${enc(subject)}${at ? `?version=${at}` : ''}`);
       if (id === request.current) { setDoc(value); setError(''); }
     } catch (value) { if (id === request.current) setError(message(value)); }
   };
@@ -83,30 +88,30 @@ export function DocSheet({ subject, version, onClose, onMail }: { subject: strin
   const editable = current && (a.kind === 'draft' || (task?.control.mode === 'human' && !task.control.pending));
   const author = a.author === 'human' ? (a.editedVia === 'loom' ? '本人在 Loom 编辑' : '本人编辑') : '助手生成';
   const exportText = () => run(async () => {
-    const value = await api<{ filename: string; content: string; encoding?: 'base64'; mediaType?: string }>(`/artifacts/${enc(subject)}/export?version=${a.version}`);
+    const value = await requestApi<{ filename: string; content: string; encoding?: 'base64'; mediaType?: string }>(`/artifacts/${enc(subject)}/export?version=${a.version}`);
     const bytes = value.encoding === 'base64' ? Uint8Array.from(atob(value.content), ch => ch.charCodeAt(0)) : value.content;
     const url = URL.createObjectURL(new Blob([bytes], { type: value.mediaType || 'text/plain;charset=utf-8' }));
     const link = document.createElement('a'); link.href = url; link.download = value.filename; link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   });
   const save = () => run(async () => {
-    const value = await api<LoomArtifact>(`/artifacts/${enc(subject)}`, 'PUT', { version: a.version, body: draft });
+    const value = await requestApi<LoomArtifact>(`/artifacts/${enc(subject)}`, 'PUT', { version: a.version, body: draft });
     setDraft(null); await load();
     return `已保存为 v${value.version}，旧版本保留。`;
   });
   const decide = (action: 'confirm' | 'discard') => run(async () => {
-    const value = await api<{ message: string }>(`/drafts/${enc(subject)}`, 'POST', { action, version: a.version });
+    const value = await requestApi<{ message: string }>(`/drafts/${enc(subject)}`, 'POST', { action, version: a.version });
     if (action === 'discard') onClose(); else await load();
     return value.message;
   });
-  const mail = () => run(async () => { onMail(await api<MailResult>(`/tasks/${enc(subject)}/mail`, 'POST', {})); });
+  const mail = () => run(async () => { onMail(await requestApi<MailResult>(`/tasks/${enc(subject)}/mail`, 'POST', {})); });
   const register = () => run(async () => {
-    await api<LoomArtifact>(`/tasks/${enc(subject)}/report-file`, 'POST', { version: a.version, filename: file });
+    await requestApi<LoomArtifact>(`/tasks/${enc(subject)}/report-file`, 'POST', { version: a.version, filename: file });
     setFile(''); await load();
     return '完整报告已登记为新版本，可按交付方式立即投递。';
   });
 
-  return <Sheet title={a.title} eyebrow={`${a.kind === 'draft' ? '静默草稿' : '任务报告'} · v${a.version} · ${author}`} onClose={onClose}
+  return <Sheet title={a.title} eyebrow={`${originLabel ? originLabel + ' · ' : ''}${a.kind === 'draft' ? '静默草稿' : '任务报告'} · v${a.version} · ${author}`} onClose={onClose}
     actions={draft !== null ? <>
       <button type="button" className="lv-btn" onClick={() => setDraft(null)}>取消编辑</button>
       <span className="lv-grow" />
@@ -149,8 +154,9 @@ export function DocSheet({ subject, version, onClose, onMail }: { subject: strin
 /** Mail goes out only after the person confirms this exact preview. */
 export function MailSheet({ result, onChange, onClose }: { result: MailResult; onChange: (result: MailResult) => void; onClose: () => void }) {
   const { locked, run } = useWorkspace();
+  const requestApi = useWorkspaceRequest();
   const p = result.proposal;
-  const act = (action: 'confirm' | 'cancel' | 'status') => run(async () => { if (p) onChange(await api<MailResult>(`/mail/${enc(p.token)}`, 'POST', { action })); });
+  const act = (action: 'confirm' | 'cancel' | 'status') => run(async () => { if (p) onChange(await requestApi<MailResult>(`/mail/${enc(p.token)}`, 'POST', { action })); });
   return <Sheet kind="dialog" title={p?.subject ?? '邮件预览'} eyebrow={p ? mailName[p.status] ?? p.status : undefined} onClose={onClose}
     actions={<>
       {p && ['preview', 'draft'].includes(p.status) && <>

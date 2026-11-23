@@ -15,11 +15,28 @@ async function csrf(): Promise<string> {
 
 export type Request = <T>(path: string, method?: string, body?: unknown, signal?: AbortSignal) => Promise<T>;
 
-export const api: Request = async <T,>(path = '', method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> => {
+export type ApiScope = { installation: 'shared' | 'mine'; workspace?: string };
+export function scopedApi(scope: ApiScope): Request {
+  return (path, method, body, signal) => request(path, method, body, signal, scope);
+}
+export const api: Request = (path, method, body, signal) => request(path, method, body, signal);
+
+async function request<T>(path = '', method = 'GET', body?: unknown, signal?: AbortSignal, scope?: ApiScope): Promise<T> {
   const writes = !['GET', 'HEAD'].includes(method), server = companyServer();
   const url = new URL(base + path, location.origin);
-  const workspace = new URLSearchParams(location.search).get('workspace');
-  if (server && workspace && !url.searchParams.has('workspace')) url.searchParams.set('workspace', workspace);
+  if (server) {
+    const current = new URLSearchParams(location.search);
+    if (scope) {
+      // A global list row carries its own authority, including when viewed from a private installation.
+      if (scope.installation === 'mine') url.searchParams.set('installation', 'mine');
+      else url.searchParams.delete('installation');
+      if (scope.workspace) url.searchParams.set('workspace', scope.workspace);
+      else url.searchParams.delete('workspace');
+    } else {
+      if (current.get('installation') === 'mine') url.searchParams.set('installation', 'mine');
+      if (current.has('workspace') && !url.searchParams.has('workspace')) url.searchParams.set('workspace', current.get('workspace')!);
+    }
+  }
   const response = await fetch(url.pathname + url.search, {
     method, signal, credentials: 'same-origin',
     headers: { 'x-orchestrator-request': '1', ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
@@ -29,7 +46,7 @@ export const api: Request = async <T,>(path = '', method = 'GET', body?: unknown
   const data = await response.json();
   if (!response.ok) { if (server && response.status === 401 && data.login === '/auth/login') { login = undefined; location.assign('/auth/login'); } throw new Error(data.error || '请求未完成，请刷新后重试。'); }
   return data as T;
-};
+}
 
 export const enc = encodeURIComponent;
 
@@ -81,5 +98,7 @@ export function duration(ms: number) {
 }
 
 export function message(error: unknown) {
-  return error instanceof Error ? error.message : String(error);
+  const text = error instanceof Error ? error.message : String(error);
+  if (/failed to fetch|networkerror|network request failed|load failed/i.test(text)) return '暂时连不上 Loom，请确认已连接公司网络后重试。';
+  return text;
 }

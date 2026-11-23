@@ -7,7 +7,9 @@ export interface LoomArtifact {
   filename?: string
   file?: import('../document-format.ts').ArtifactFile
 }
+export interface LoomSpecialist { id: string; label: string }
 export interface LoomTask {
+  specialist?: LoomSpecialist & { assigned: boolean }
   id: string; title: string; description: string; status: 'open' | 'ended' | 'blocked'; outcome?: string
   createdAt: number; updatedAt: number; summary: string; completed: boolean
   executionState?: 'queued' | 'running' | 'waiting'
@@ -47,9 +49,10 @@ export interface LoomSnapshot {
   resultDeliveries: LoomResultReceipt[]
   connection: { appId: string; name: string; cardsEnabled: boolean; draftsEnabled: boolean; mailProvider: string
     chats: { chatId: string; name: string; listen: string }[]; health: { id: string; state: string }[] }
+  workerTeam?: LoomSpecialist[]
   tasks: LoomTask[]; artifacts: LoomArtifact[]
   drafts: { id: string; title: string; status: string; at: string; confirmedVersion?: number }[]
-  events: { id: string; text: string; at: string; chat: string; direct: boolean; actor?: string; contextOnly?: boolean; action?: string; decision?: string; observed: boolean; system?: boolean; taskIds?: string[]; processing?: 'queued' | 'evaluating'; inputKind?: 'attachment' | 'thread-reply'; batched?: boolean }[]
+  events: { id: string; text: string; at: string; chat: string; direct: boolean; actor?: string; actorName?: string; contextOnly?: boolean; action?: string; decision?: string; observed: boolean; system?: boolean; taskIds?: string[]; processing?: 'queued' | 'evaluating'; inputKind?: 'attachment' | 'thread-reply'; batched?: boolean }[]
   policyRevision: number; delegations: LoomDelegation[]
   recordings?: { available: boolean; provider: 'bailian' | 'local'; model: string; items: { id: string; title: string; status: string; at: string; updatedAt: string; ticketId?: string; duration?: number; processedSeconds?: number; detail?: string; transcriptReady: boolean }[] }
   rules: { id: string; name: string; enabled: boolean; text: string }[]

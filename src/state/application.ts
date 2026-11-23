@@ -1,3 +1,4 @@
+import type { LiveContextResearch } from './live-context.ts'
 /** First async command slice: existing intake/decision/report/reply rules, external state and durable effects.
  * Not a second live Runtime: callers must explicitly opt in and supply trusted authorization on EVERY command.
  */
@@ -24,6 +25,7 @@ export interface AsyncOrchestratorOptions {
   authorize(tx: StateTransaction, command: CommandContext): Promise<CommandAuthority>
   /** Advisory only. Losing this wakeup must not lose a job; an exception cannot undo COMMIT. */
   wake?(): void
+  contextResearch?: LiveContextResearch
   requireWorkerBindings?: boolean
   /** Persist follow-on intents in the SAME report transaction. Must not perform external I/O. */
   reported?(tx: StateTransaction, ticket: Ticket, report: WorkerReport): Promise<void>
@@ -136,7 +138,10 @@ export class AsyncOrchestrator {
             throw new StateConflict('Trigger ID reused with different content')
         }
         await tx.put('source-event', eventId, { installationId, sourceEventId, triggerId: trigger.id, parameterHash: digest }, 0)
-        if (feishu && result === 'stored') await recordFeishuSignal(tx, trigger)
+        if (feishu && result === 'stored') {
+          await recordFeishuSignal(tx, trigger)
+          await this.options.contextResearch?.record(tx, trigger)
+        }
         return result
       })
   }
@@ -145,7 +150,11 @@ export class AsyncOrchestrator {
     return this.command({ ...identity, name: 'decide', triggerId }, { triggerId, outcome }, [{ family: 'trigger', id: triggerId },
       ...outcome.kind === 'stop' ? [{ family: 'ticket' as const, id: outcome.ticketId }] : []], async (engine, tx) => {
         await this.options.deciding?.(tx, triggerId, outcome)
-        const result = engine.decide(triggerId, outcome)
+        if (outcome.kind === 'accept' && outcome.audit?.contextOpportunity && !this.options.contextResearch)
+          outcome = { kind: 'ignore', evalId: outcome.evalId, reason: '此工作空间已关闭讨论机会判断' }
+        const result = this.options.contextResearch && outcome.kind === 'accept' && outcome.rules?.includes('office-research')
+          ? await this.options.contextResearch.decide(tx, engine.candidate(triggerId), outcome, reviewed => engine.decide(triggerId, reviewed))
+          : engine.decide(triggerId, outcome)
         await this.options.decided?.(tx, result)
         return result
       })

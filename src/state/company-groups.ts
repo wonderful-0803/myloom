@@ -1,6 +1,7 @@
 /** One bot, independently authorized group runtimes and a durable, explicit workspace directory. */
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
+import type { AppGroupAdmins } from './app-group-admins.ts'
 import { SettingsSchema } from '../policy.ts'
 import { GroupWorkspaceSchema } from '../group-mode.ts'
 import { ProductAccess, AccessDenied } from './access.ts'
@@ -10,10 +11,12 @@ import { initializeCompany } from './server.ts'
 import type { StateStore, StateScope } from './ports.ts'
 import { StateConflict } from './ports.ts'
 import type { FeishuWire } from './feishu.ts'
+import { readFeishuMembers } from '../sources/feishu-members.ts'
 import { hash } from './hash.ts'
 import type { GatewayHttpControl } from './http.ts'
 const Create = z.object({ chatId: z.string().regex(/^oc_[A-Za-z0-9]+$/), masters: z.array(z.string().regex(/^ou_[A-Za-z0-9]+$/)).min(1).max(20), mode: z.enum(['observe', 'auto']), requestId: z.uuid() }).strict()
-const GroupRecordSchema = z.object({ spaceId: z.uuid(), chatId: z.string().regex(/^oc_[A-Za-z0-9]+$/), name: z.string().min(1).max(60), since: z.iso.datetime(), requestId: z.uuid(), inputHash: z.string(), registration: Create.optional() }).strict()
+const QuickCreate = z.object({ reference: z.string().trim().min(1).max(100), mode: Create.shape.mode.default('observe'), requestId: z.uuid() }).strict()
+const GroupRecordSchema = z.object({ spaceId: z.uuid(), chatId: z.string().regex(/^oc_[A-Za-z0-9]+$/), name: z.string().min(1).max(60), since: z.iso.datetime(), requestId: z.uuid(), inputHash: z.string(), operator: z.string().regex(/^ou_[A-Za-z0-9]+$/).optional(), registration: Create.optional() }).strict()
 export type CompanyGroupRecord = z.infer<typeof GroupRecordSchema>
 const Catalog = z.object({ version: z.literal(1), groups: z.array(GroupRecordSchema).min(1).max(20) }).strict().refine(value =>
   ['spaceId', 'chatId', 'requestId'].every(key => new Set(value.groups.map(group => group[key as keyof CompanyGroupRecord])).size === value.groups.length), 'Group directory identities must be unique')
@@ -30,7 +33,7 @@ export function groupCompanyConfig(primary: Record<string, unknown>, paths: { sp
   return value
 }
 export interface CompanyGroupsOptions {
-  store: StateStore; primary: CompanyServer; wire: FeishuWire
+  store: StateStore; primary: CompanyServer; wire: FeishuWire; admission?: AppGroupAdmins
   /** Boot a fresh isolated native context with this already-initialized scope; never reuse another group's provider. */
   factory(record: CompanyGroupRecord): Promise<CompanyServer>
 }
@@ -42,6 +45,7 @@ export class CompanyGroups {
   private constructor(private options: CompanyGroupsOptions) { this.servers.set(options.primary.scope.spaceId, options.primary) }
   static async open(options: CompanyGroupsOptions) {
     const groups = new CompanyGroups(options), config = await options.store.transaction(options.primary.scope, tx => options.primary.access.configuration(tx))
+    if (options.admission && (options.admission.appId !== config.installation.appId || options.admission.operator !== config.installation.operator)) throw new AccessDenied('Application role resolver differs from installation')
     if (!config.group) throw new AccessDenied('Multi-group entry requires a group primary workspace')
     await options.store.transaction(options.primary.scope, async tx => {
       const previous = await tx.get('installation', 'group-directory')
@@ -62,7 +66,7 @@ export class CompanyGroups {
     const access = new ProductAccess(this.options.primary.installationId)
     return this.options.store.transaction(this.scope(record), async tx => {
       const config = await (actor ? access.user(tx, actor) : access.configuration(tx))
-      if (config.group?.chatId !== record.chatId || ['appId', 'botId', 'tenantKey', 'operator'].some(key => config.installation[key as keyof Installation] !== primary.installation[key as keyof Installation])) throw new AccessDenied('Group installation differs from the shared bot')
+      if (config.group?.chatId !== record.chatId || config.installation.operator !== (record.operator ?? primary.installation.operator) || ['appId', 'botId', 'tenantKey'].some(key => config.installation[key as keyof Installation] !== primary.installation[key as keyof Installation])) throw new AccessDenied('Group installation differs from the shared bot')
       return config
     })
   }
@@ -101,7 +105,7 @@ export class CompanyGroups {
     const primary = await this.options.store.transaction(this.options.primary.scope, tx => this.options.primary.access.configuration(tx))
     for (const record of await this.records()) {
       if (!await this.options.store.transaction(this.scope(record), tx => tx.get('settings', 'current'))) {
-        if (actor === primary.installation.operator) items.push({ spaceId: record.spaceId, chatId: record.chatId, name: record.name, enabled: false, mode: 'observe' as const, revision: 0, state: 'error' as const, canManage: true })
+        if (actor === (record.operator ?? primary.installation.operator)) items.push({ spaceId: record.spaceId, chatId: record.chatId, name: record.name, enabled: false, mode: 'observe' as const, revision: 0, state: 'error' as const, canManage: true })
         continue
       }
       try {
@@ -112,7 +116,10 @@ export class CompanyGroups {
           ...(server?.sourceHealthDetail ? { detail: server.sourceHealthDetail } : {}), canManage: actor === config.installation.operator })
       } catch (error) { if (!(error instanceof AccessDenied)) throw error }
     }
-    return { groups: items, canManage: actor === primary.installation.operator, maxGroups: 20, operator: primary.installation.operator }
+    const primaryOperator = actor === primary.installation.operator
+    const admissionRole = await this.options.admission?.role(actor)
+    return { groups: items, canManage: primaryOperator || admissionRole === 'administrator', ...(admissionRole ? { admissionRole } : {}),
+      canBrowseChats: primaryOperator || admissionRole === 'administrator', maxGroups: 20, operator: actor }
   }
   async resolve(actor: string, id?: string) {
     // Older links select primary only; there is never an implicit fallback from an explicitly selected scope.
@@ -132,62 +139,89 @@ export class CompanyGroups {
     return server.gatewayHttpControl()
   }
   async chats(actor: string) {
-    await this.operator(actor)
-    const chats: { chatId: string; name: string }[] = [], seen = new Set<string>(); let page: string | undefined
-    for (let n = 0; n < 10; n++) {
-      const result = z.object({ items: z.array(z.object({ chat_id: z.string().regex(/^oc_[A-Za-z0-9]+$/), name: z.string().max(60) })).max(100), has_more: z.boolean(), page_token: z.string().optional() }).parse(
-        await this.options.wire.lark(['api', 'GET', '/open-apis/im/v1/chats', '--params', JSON.stringify({ page_size: 100, ...(page ? { page_token: page } : {}) })], AbortSignal.timeout(60000)))
-      chats.push(...result.items.map(chat => ({ chatId: chat.chat_id, name: chat.name })))
-      if (!result.has_more) { await this.operator(actor); return { chats } }
-      if (!result.page_token || seen.has(result.page_token)) throw new StateConflict('群列表分页未前进。')
-      page = result.page_token; seen.add(page)
+    await this.requireAdmission(actor)
+    const registered = new Set((await this.records()).map(record => record.chatId))
+    const signal = AbortSignal.timeout(18_000)
+    const listed = await joinedChats(this.options.wire, signal)
+    const candidates = listed.chats.filter(group => !registered.has(group.chatId))
+    const visible = new Set<string>()
+    let next = 0, incomplete = false
+    // Bound CLI concurrency and the total lookup time. Only proven memberships leave the server.
+    const check = async () => {
+      while (next < candidates.length && !signal.aborted) {
+        const group = candidates[next++]!
+        try {
+          const users = await groupMembers(this.options.wire, group.chatId, signal)
+          if (users.some(user => user.member_id === actor)) visible.add(group.chatId)
+        } catch { incomplete = true }
+      }
     }
-    throw new StateConflict('群列表超过读取上限，请输入目标群 ID 后核验成员。')
+    await Promise.all(Array.from({ length: Math.min(3, candidates.length) }, check))
+    await this.requireAdmission(actor, true)
+    return { chats: candidates.filter(group => visible.has(group.chatId)), incomplete: incomplete || next < candidates.length }
+  }
+  async members(actor: string, reference: string) {
+    await this.requireAdmission(actor, true)
+    return this.verifyReference(actor, reference)
+  }
+  private async verifyReference(actor: string, reference: string) {
+    let chatId = reference.trim()
+    if (!chatId.startsWith('oc_')) {
+      z.string().min(1).max(60).parse(chatId)
+      const matches = (await joinedChats(this.options.wire)).chats.filter(chat => chat.name === chatId)
+      const unavailable = '请先将机器人加入你所在的群，再填写完整群名。同名群请使用群 ID。'
+      if (matches.length !== 1) throw new StateConflict(unavailable)
+      chatId = matches[0]!.chatId
+      try { return { chatId, ...await verifiedGroup(this.options.wire, actor, chatId) } }
+      catch (error) { if (error instanceof AccessDenied) throw new StateConflict(unavailable); throw error }
+    }
+    return { chatId, ...await verifiedGroup(this.options.wire, actor, chatId) }
+  }
+  private async requireAdmission(actor: string, fresh = false) {
+    if (this.options.admission) await this.options.admission.require(actor, fresh)
+    else await this.operator(actor)
   }
 
-  async members(actor: string, chatId: string) {
-    z.string().regex(/^oc_[A-Za-z0-9]+$/).parse(chatId); const config = await this.operator(actor)
-    // Chat must be one the bot can actually access; never trust a browser-supplied group title.
-    const detail = z.object({ name: z.string().min(1).max(60) }).parse(await this.options.wire.lark(['api', 'GET', `/open-apis/im/v1/chats/${chatId}`], AbortSignal.timeout(60000)))
-    const result = z.object({ users: z.array(z.object({ member_id: z.string().regex(/^ou_[A-Za-z0-9]+$/), name: z.string().max(100).optional() })).max(10000), has_more: z.literal(false), truncations: z.array(z.unknown()).max(0).optional() }).parse(
-      await this.options.wire.lark(['im', '+chat-members-list', '--chat-id', chatId, '--member-types', 'user', '--page-all', '--page-limit', '0'], AbortSignal.timeout(60000)))
-    if (!result.users.some(member => member.member_id === config.installation.operator)) throw new AccessDenied('Administrator must be a verified member of this group')
-    await this.operator(actor); return { name: detail.name, members: result.users.map(user => ({ id: user.member_id, name: user.name })) }
-  }
   async create(actor: string, raw: unknown) {
-    const input = Create.parse(raw), fingerprint = hash(input), verified = await this.members(actor, input.chatId), config = await this.operator(actor)
+    const request = z.union([QuickCreate, Create]).parse(raw)
+    await this.requireAdmission(actor)
+    const verified = await this.verifyReference(actor, 'reference' in request ? request.reference : request.chatId)
+    const input = 'reference' in request
+      ? { chatId: verified.chatId, mode: request.mode, masters: [actor], requestId: request.requestId }
+      : request
+    const fingerprint = hash(input)
+    await this.requireAdmission(actor, true)
     const ids = new Set(input.masters)
-    if (ids.size !== input.masters.length || !ids.has(config.installation.operator) || input.masters.some(id => !verified.members.some(person => person.id === id))) throw new AccessDenied('Select verified masters and retain the administrator')
-    const record = await this.options.store.transaction(this.options.primary.scope, async tx => {
-      await this.options.primary.access.user(tx, actor, true)
+    if (ids.size !== input.masters.length || !ids.has(actor) || input.masters.some(id => !verified.members.some(person => person.id === id))) throw new AccessDenied('Select verified masters and retain the administrator')
+    const { record, config } = await this.options.store.transaction(this.options.primary.scope, async tx => {
+      const config = await this.options.primary.access.configuration(tx)
+      if (actor !== config.installation.operator && (this.options.admission?.appId !== config.installation.appId || this.options.admission.operator !== config.installation.operator)) throw new AccessDenied()
       const row = (await tx.get('installation', 'group-directory'))!, catalog = Catalog.parse(row.value)
       const old = catalog.groups.find(group => group.requestId === input.requestId || group.chatId === input.chatId)
-      if (old) { if (old.requestId !== input.requestId || old.inputHash !== fingerprint) throw new StateConflict('该群已登记，或接入请求内容已变化。'); return old }
+      if (old) { if (actor !== (old.operator ?? config.installation.operator) || old.requestId !== input.requestId || old.inputHash !== fingerprint) throw new StateConflict('该群已登记，或接入请求内容已变化。'); return { record: old, config } }
       if (catalog.groups.length >= 20) throw new StateConflict('当前最多接入二十个独立群。')
-      const record: CompanyGroupRecord = { spaceId: randomUUID(), chatId: input.chatId, name: verified.name, since: new Date(await tx.now()).toISOString(), requestId: input.requestId, inputHash: fingerprint, registration: input }
+      const record: CompanyGroupRecord = { spaceId: randomUUID(), chatId: input.chatId, name: verified.name, ...(actor === config.installation.operator ? {} : { operator: actor }), since: new Date(await tx.now()).toISOString(), requestId: input.requestId, inputHash: fingerprint, registration: input }
       // Intent is durable before any separate-space setup or native boot; retry keeps the same spaceId.
       await tx.put('installation', row.id, { ...catalog, groups: [...catalog.groups, record] }, row.revision)
       await tx.put('audit', `group-register/${input.requestId}`, { actor, spaceId: record.spaceId, chatId: record.chatId, at: record.since }, 0)
-      return record
+      return { record, config }
     })
     const scope = this.scope(record)
     const exists = await this.options.store.transaction(scope, tx => tx.get('settings', 'current'))
     if (!exists) {
-      const installation: Installation = { ...config.installation, since: record.since }
-      const settings = SettingsSchema.parse({ paused: false, sources: { github: { enabled: false }, feishu: { enabled: true, config: { ownerOnly: true, directMessages: false, otherChats: 'none', chats: [{ chatId: record.chatId, name: record.name, listen: 'all' }], cardsEnabled: false, draftsEnabled: false } } },
-        policy: { sources: { feishu: { allowed: [{ id: config.installation.operator }], workspace: GroupWorkspaceSchema.parse({ mode: 'group', operator: config.installation.operator, chatId: record.chatId, name: record.name, masters: verified.members.filter(person => ids.has(person.id)), spaceId: record.spaceId, since: record.since }) } },
-          rules: [{ id: 'office-summary', name: '工作总结与纪要', enabled: true, instruction: '仅根据本群已授权来源整理明确要求的总结或纪要，区分提议与决定，保留引用，定稿只交付原线程。' }, { id: 'office-data', name: '数据汇总', enabled: true, instruction: '仅汇总本群明确提供且口径清楚的数据，工具不足如实说明，不猜测数字，不修改业务源数据。' }, { id: 'office-research', name: '资料查阅', enabled: true, instruction: '只查阅本群已授权且有受控读取能力的资料，引用来源，缺少连接器时如实说明。' }] },
-        eval: { mode: input.mode, model: config.settings.eval.model }, executor: { model: config.settings.executor.model, maxWorkers: Math.min(config.settings.executor.maxWorkers, 2) } })
+      const installation: Installation = { ...config.installation, operator: actor, since: record.since }
+      const settings = groupSettings(record, installation.operator, verified.members.filter(person => ids.has(person.id)), input.mode, config.settings)
       try { await initializeCompany(this.options.store, scope, installation, settings) } catch (error) {
         if (!await this.options.store.transaction(scope, tx => tx.get('settings', 'current'))) throw error
       }
     }
     await this.ensure(record)
-    return { spaceId: record.spaceId, message: '群已接入；主人、规则和历史与其他群独立。' }
+    return { spaceId: record.spaceId, message: '群已接入。' }
   }
   async retry(actor: string, spaceId: string) {
-    await this.operator(actor); const record = (await this.records()).find(group => group.spaceId === spaceId)
-    if (!record) throw new AccessDenied('Unknown workspace')
+    await this.requireAdmission(actor, true); const record = (await this.records()).find(group => group.spaceId === spaceId)
+    if (!record || (record.operator && record.operator !== actor)) throw new AccessDenied('Unknown workspace')
+    if (!record.operator) await this.operator(actor)
     if (!await this.options.store.transaction(this.scope(record), tx => tx.get('settings', 'current'))) {
       if (!record.registration) throw new StateConflict('Missing registration intent')
       return this.create(actor, record.registration)
@@ -195,4 +229,37 @@ export class CompanyGroups {
     await this.ensure(record); return { spaceId, message: '已重新检查群接入。' }
   }
   async close() { this.closing = true; await Promise.allSettled(this.opening.values()); await Promise.allSettled([...this.servers.values()].map(server => server.stop())) }
+}
+
+export async function joinedChats(wire: FeishuWire, signal: AbortSignal = AbortSignal.timeout(60000)) {
+  const chats: { chatId: string; name: string }[] = [], seen = new Set<string>(); let page: string | undefined
+  for (let n = 0; n < 10; n++) {
+    const result = z.object({ items: z.array(z.object({ chat_id: z.string().regex(/^oc_[A-Za-z0-9]+$/), name: z.string().max(60) })).max(100), has_more: z.boolean(), page_token: z.string().optional() }).parse(
+      await wire.lark(['api', 'GET', '/open-apis/im/v1/chats', '--params', JSON.stringify({ page_size: 100, ...(page ? { page_token: page } : {}) })], signal))
+    chats.push(...result.items.map(chat => ({ chatId: chat.chat_id, name: chat.name })))
+    if (!result.has_more) return { chats }
+    if (!result.page_token || seen.has(result.page_token)) throw new StateConflict('群列表分页未前进。')
+    page = result.page_token; seen.add(page)
+  }
+  throw new StateConflict('群列表超过读取上限，请输入目标群 ID 后核验成员。')
+}
+
+export async function verifiedGroup(wire: FeishuWire, operator: string, chatId: string) {
+  z.string().regex(/^oc_[A-Za-z0-9]+$/).parse(chatId)
+  // Chat must be one the bot can actually access; never trust a browser-supplied group title.
+  const detail = z.object({ name: z.string().min(1).max(60) }).parse(await wire.lark(['api', 'GET', `/open-apis/im/v1/chats/${chatId}`], AbortSignal.timeout(60000)))
+  const users = await groupMembers(wire, chatId, AbortSignal.timeout(60000))
+  if (!users.some(member => member.member_id === operator)) throw new AccessDenied('Administrator must be a verified member of this group')
+  return { name: detail.name, members: users.map(user => ({ id: user.member_id, name: user.name })) }
+}
+async function groupMembers(wire: FeishuWire, chatId: string, signal: AbortSignal) {
+  const result = await readFeishuMembers(chatId, args => wire.lark(args, signal))
+  if (!result.complete) throw new StateConflict('群成员列表不完整，请稍后重新核验。')
+  return result.users
+}
+export function groupSettings(record: Pick<CompanyGroupRecord, "chatId" | "spaceId" | "name" | "since">, operator: string, masters: {id: string; name?: string}[], mode: "observe" | "auto", template: Pick<z.infer<typeof SettingsSchema>, "eval" | "executor">) {
+  return SettingsSchema.parse({ paused: false, sources: { github: { enabled: false }, feishu: { enabled: true, config: { ownerOnly: true, directMessages: false, otherChats: 'none', chats: [{ chatId: record.chatId, name: record.name, listen: 'all' }], cardsEnabled: false, draftsEnabled: false } } },
+        policy: { sources: { feishu: { allowed: [{ id: operator }], workspace: GroupWorkspaceSchema.parse({ mode: 'group', operator: operator, chatId: record.chatId, name: record.name, masters, spaceId: record.spaceId, since: record.since }) } },
+          rules: [{ id: 'office-summary', name: '工作总结与纪要', enabled: true, instruction: '仅根据本群已授权来源整理明确要求的总结或纪要，区分提议与决定，保留引用，定稿只交付原线程。' }, { id: 'office-data', name: '数据汇总', enabled: true, instruction: '仅汇总本群明确提供且口径清楚的数据，工具不足如实说明，不猜测数字，不修改业务源数据。' }, { id: 'office-research', name: '资料查阅', enabled: true, instruction: '只查阅本群已授权且有受控读取能力的资料，引用来源，缺少连接器时如实说明。' }] },
+        eval: { mode, model: template.eval.model }, executor: { model: template.executor.model, maxWorkers: Math.min(template.executor.maxWorkers, 2) } })
 }

@@ -12,8 +12,12 @@ import { SqlSessionPersistence } from './dsh-state/provider.ts'
 import type { FeishuWire } from './state/feishu.ts'
 import type { CompanyCapacity } from './state/company-capacity.ts'
 import { WorkerToolsSchema } from './state/worker-capabilities.ts'
+import { resolveRoleModel } from './app/role-models.ts'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import type { MemoryWorkflowAuthority } from './state/memory-workflow.ts'
+import type { ProductAccess } from './state/access.ts'
 
-declare module '@deepseek-ai/cordis' { interface Context { loomCompany: CompanyServer; loomCompanyHost: { wire: FeishuWire; capacity: CompanyCapacity; gatewayHost?: CompanyGatewayHost } } }
+declare module '@deepseek-ai/cordis' { interface Context { loomCompany: CompanyServer; loomCompanyHost: { wire: FeishuWire; capacity: CompanyCapacity; gatewayHost?: CompanyGatewayHost; appSecret?: () => Promise<string>; contextSince?: string; memoryAuthority?: MemoryWorkflowAuthority; direct?: NonNullable<ProductAccess['direct']> } } }
 
 export { NativeOfficeBackend }
 
@@ -33,7 +37,7 @@ export async function apply(ctx: Context, config: ReturnType<typeof Config>): Pr
   const host = ctx.get('loomCompanyHost')
   const databaseUrl = process.env[value.databaseUrlEnv]
   if (!databaseUrl) throw new Error('Company database credential environment is missing')
-  if (['feishu', 'feishu-workbench'].includes(value.loginMode) && !process.env[value.appSecretEnv]) throw new Error('Company app secret environment is missing')
+  if (['feishu', 'feishu-workbench'].includes(value.loginMode) && !host?.appSecret && !process.env[value.appSecretEnv]) throw new Error('Company app secret environment is missing')
   const nativeState = value.nativeState === 'external' ? ctx.sessionPersistence : undefined
   if (value.nativeState !== 'external' && ctx.sessionPersistence instanceof SqlSessionPersistence) throw new Error('Select external native state to share the SQL provider lease authority')
   if (nativeState && !(nativeState instanceof SqlSessionPersistence)) throw new Error('External native state requires the SQL SessionPersistence plugin; no local fallback')
@@ -44,12 +48,32 @@ export async function apply(ctx: Context, config: ReturnType<typeof Config>): Pr
     const relative = (await import('node:path')).relative(value.scratch, value.attachmentHome)
     if (relative === '' || !relative.startsWith('../')) throw new Error('Persistent attachments cannot live inside compute scratch')
   }
+  // An operator explicitly enrolls each workspace and fixes its first eligible event timestamp.
+  const contextSpaces = z.record(z.uuid(), z.iso.datetime()).parse(JSON.parse(process.env.LOOM_CONTEXT_RESEARCH_SPACES ?? '{}'))
   const server = await CompanyServer.open({ scope: { tenantId: value.tenantId, spaceId: value.spaceId }, installationId: value.installationId,
     databaseUrl, ...(nativeState ? { store: nativeState.authority.store } : {}), blobRoot: value.blobRoot, scratch: value.scratch, origin: value.origin, port: value.port, cli: value.cli, loginMode: value.loginMode,
-    botSecretRoot: join(value.blobRoot, '..', 'bot-secrets'),
+    contextResearchSince: host?.contextSince ?? contextSpaces[value.spaceId], botSecretRoot: join(value.blobRoot, '..', 'bot-secrets'),
+    ...(host ? { memoryAuthority: host.memoryAuthority, direct: host.direct } : {}),
     ...(value.gateway ? { gateway: value.gateway } : {}), ...(host?.gatewayHost ? { gatewayHost: host.gatewayHost } : {}), ...(value.remoteExecution ? { remoteExecution: value.remoteExecution } : {}),
-    ...(host ? { wire: host.wire, embedded: true } : {}), assets: packagePath('loom', 'dist', 'client'), appSecret: async () => {
+    ...(host ? { wire: host.wire, embedded: true } : {}), assets: packagePath('loom', 'dist', 'client'), appSecret: host?.appSecret ?? (async () => {
       const secret = process.env[value.appSecretEnv]; if (!secret) throw new Error('Company app secret environment is missing'); return secret
+    }), personalCompletion: async (input, model) => {
+      const selection = model ? await resolveRoleModel(ctx, model) : ctx.get('agentDefaultModel')?.currentSelection()
+      if (!selection) throw new Error('Personal task model is unavailable')
+      let body = '', finished = false
+      const { sessionId, text, ...request } = input
+      for await (const chunk of ctx.llm.stream({ ...selection, ...request, tools: [],
+        ...(sessionId ? { sessionId: SessionId(sessionId) } : {}),
+        messages: [{ role: 'user', content: [{ type: 'text', text }] }] })) {
+        input.signal.throwIfAborted()
+        if (chunk.type === 'block-end') {
+          if (chunk.block.type === 'text') body += chunk.block.text
+          if (chunk.block.type === 'tool-call' || body.length > 14_000) throw new Error('Invalid personal task output')
+        }
+        if (chunk.type === 'finish') finished = chunk.reason.kind === 'stop'
+      }
+      if (!finished) throw new Error('Personal task model did not finish')
+      return body
     }, backend: async services => { const backend = new NativeOfficeBackend({ ...services, context: ctx, nativeState, nativeWorker: true, workerTools: value.workerTools, legacyWorkspaceRoots: value.legacyWorkspaceRoots }); return host ? host.capacity.wrap(backend) : backend } })
   ctx.effect(() => () => server.stop())
   await server.start()

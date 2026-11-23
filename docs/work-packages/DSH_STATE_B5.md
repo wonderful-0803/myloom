@@ -54,6 +54,15 @@ pnpm dsh-state:smoke:office --harness-root /absolute/path/to/@deepseek-ai/dsh \
 
 真实模型的任务理解和工具顺序不保证和受控模型一致；如果没有实际完成要求，不输出通过。每次脚本最多 80 次回环模型请求、真实转发最多 30 次、单次上游请求超时 45 秒；每个计算子进程超时 120 秒。子进程只收到回环测试 key，真实模型密钥仅在父进程的私有环境中供转发使用。脚本清理自己的临时目录，不删除测试数据库；数据库容器由操作者单独销毁。
 
+本轮新增隔离 PostgreSQL 启动器 `scripts/replay-dsh-rc3-live-postgres.mjs`。它要求显式提供已审核的 rc.3 Harness 根目录，在临时目录创建 PostgreSQL、临时数据库 `loom_agentloop_test` 和随机监听端口，再调用上述真实 AgentLoop 脚本。默认从本机 Harness 凭据文件读取模型密钥，也接受 `LOOM_B5_LIVE_KEY` 覆盖；密钥只进入子进程环境，不写入日志或数据库。复现方式如下：
+
+```sh
+LOOM_RC3_HARNESS_ROOT=/absolute/path/to/@deepseek-ai/dsh \
+pnpm experiment:dsh-rc3:live:pg
+```
+
+本轮使用 `@deepseek-ai/dsh@0.2.1-rc.3`、DashScope `deepseek-v4.1-flash-1017` 和临时 PostgreSQL 实际通过 `restart` 与 `takeover` 两个场景。输出确认真实 AgentLoop、preset registry、pi-ai adapter 均启用，共 10 次真实模型调用；两场景都在新进程恢复原 Session，完成 1 次隔离文件交付，第三次 inspect 未产生新事件或重复交付。输入仍是虚构 R1/R2，飞书使用隔离传输替身。
+
 ## 尚未覆盖
 
 无停止证明的 SIGKILL 自动恢复、结构化附件/文件目录迁移、全 profile 的第三方插件兼容、生产容量/高可用、盒子正式切换、真实飞书重启交付和网关/Runner 仍未完成。B1 的原生日志故障测试不等于已验证任意外部副作用可安全重放；当前面对该情况保留 hold，需操作证据及后续执行账本。不能据本批宣布整个 B 包完成。

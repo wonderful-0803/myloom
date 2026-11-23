@@ -55,7 +55,7 @@ async function exportFrozen(config, source, evidence) {
   const contract = RecoveryContractSchema.parse(source.contract), root = source.harnessRoot
   if (!root || !isAbsolute(root)) throw new Error('Explicit installed Harness root required')
   const manifest = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'))
-  if (manifest.name !== '@deepseek-ai/dsh' || manifest.version !== '0.2.1-rc.3') throw new Error('Native exporter is pinned to Harness rc.3')
+  if (manifest.name !== '@deepseek-ai/dsh' || manifest.version !== contract.harnessVersion) throw new Error('Exporter Harness and archive contract differ')
   const actual = createRequire(join(root, 'package.json')), load = name => import(pathToFileURL(actual.resolve(`@deepseek-ai/${name}`)).href)
   const [{ Context }, jsonl, json] = await Promise.all([load('cordis'), load('dsh-session-persistence-jsonl'), load('dsh-storage-json')])
   const folder = await mkdtemp(join(tmpdir(), 'loom-native-frozen-')), sessionCopy = join(folder, 'sessions'), metadataCopy = join(folder, 'metadata')

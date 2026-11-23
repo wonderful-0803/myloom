@@ -1,3 +1,4 @@
+import { LiveContextResearch } from './live-context.ts'
 /** Explicit company service composition. No legacy Runtime, SQLite mirror or Harness administration routes are mounted. */
 import { createServer } from 'node:http'
 import type { Server } from 'node:http'
@@ -33,8 +34,12 @@ import { loadGatewayTlsMaterial, loadOrCreateGatewayIdentity } from '../executio
 import { CompanyRemoteExecution, type RemoteExecutionProfile } from '../execution/company.ts'
 import { WorkbenchBotService } from './workbench.ts'
 import type { WorkbenchHttpControl } from './workbench.ts'
+import type { PersonalCompletion } from './personal-memory.ts'
+import { MemoryWorkflow, memoryObserveKind } from './memory-workflow.ts'
+import type { MemoryWorkflowAuthority } from './memory-workflow.ts'
+import type { RoleModel } from '../policy.ts'
 
-export interface CompanyBackend extends Pick<AsyncRuntimeOptions, 'assess' | 'work' | 'stop'> { close(): Promise<void>; recover?(ticketId?: string): Promise<void> }
+export interface CompanyBackend extends Pick<AsyncRuntimeOptions, 'assess' | 'work' | 'stop'> { readonly supportsWorkerTeam?: boolean; close(): Promise<void>; recover?(ticketId?: string): Promise<void> }
 export interface CompanyGatewayOptions { host: string; port: number; tlsKey: string; tlsCert: string; identityKey: string; requestCert?: boolean; ca?: string }
 /** One TLS listener and one Gateway identity shared by every group in a company host. */
 export class CompanyGatewayHost {
@@ -59,9 +64,14 @@ export interface CompanyServerOptions {
   scope: StateScope; installationId: string; databaseUrl?: string; store?: StateStore; blobRoot: string; scratch: string; assets: string
   origin: string; port: number; cli: string; appSecret?: () => Promise<string>
   backend(services: Omit<NativeOptions, 'context'>): Promise<CompanyBackend>
+  personalCompletion?(input: Parameters<PersonalCompletion>[0], model: RoleModel | null): Promise<string>
+  memoryAuthority?: MemoryWorkflowAuthority
+  /** The broker grants one authenticated actor and p2p chat on this embedded scope. */
+  direct?: NonNullable<ProductAccess['direct']>
   wire?: FeishuWire; login?: LoginProvider; development?: boolean; loginMode?: 'feishu' | 'feishu-workbench' | 'ssh-operator' | 'local-operator'
   /** Private directory for bot secrets collected by the Workbench binding wizard. */
   botSecretRoot?: string
+  contextResearchSince?: string
   gateway?: CompanyGatewayOptions
   gatewayHost?: CompanyGatewayHost
   /** Explicit opt-in profile for routing accepted company tasks to one paired read-only Runner. */
@@ -72,6 +82,13 @@ export interface CompanyServerOptions {
 function within(parent: string, child: string) { const path = relative(parent, child); return path === '' || path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path) }
 /** Runs product HTTP, native execution and one installed Feishu source against the same persistent stores. */
 export class CompanyServer {
+  memoryWorkflow?: MemoryWorkflow
+  async completePersonal(input: Parameters<PersonalCompletion>[0]): Promise<string> {
+    if (!this.options.personalCompletion) throw new Error('Personal model is not configured')
+    const model = await this.store.transaction(this.options.scope, async tx => (await this.access.configuration(tx)).settings.executor.model)
+    input.signal.throwIfAborted()
+    return this.options.personalCompletion(input, model)
+  }
   readonly runtime: AsyncTaskRuntime
   readonly product: StateProduct
   readonly artifacts: DurableArtifacts
@@ -108,9 +125,17 @@ export class CompanyServer {
     try {
       const access = new ProductAccess(options.installationId), config = await store.transaction(options.scope, tx => access.configuration(tx))
       if (feishuSettings(config.registry).cardsEnabled) throw new AccessDenied('Company entry currently uses explicit text controls and workbench; disable legacy card callbacks before cutover')
-      if (!config.group) throw new AccessDenied('Company entry requires the existing explicitly authorized single-group workspace; personal desktop Runtime remains separate')
-      let meetings: DurableMeetings
-      const blobs = await LocalBlobStore.open(options.blobRoot), artifacts = new DurableArtifacts({ store, scope: options.scope, blobs, requireWorkerBindings: true, authorize: (tx, actor, subject, op, version) => access.artifact(tx, actor, subject, op, version), checkSource: (actor, subject) => meetings.checkSource(actor, subject), evidence: (tx, actor, subject) => meetings.evidence(tx, actor, subject) })
+      if (options.direct) {
+        const source = feishuSettings(config.registry)
+        if (!options.embedded || !options.memoryAuthority || config.group || options.direct.actor !== config.installation.operator ||
+          !source.ownerOnly || !source.directMessages || source.chats.length || source.otherChats !== 'none') throw new AccessDenied('Direct workspace requires an isolated verified owner')
+        access.direct = options.direct
+      } else if (!config.group) throw new AccessDenied('Company entry requires the existing explicitly authorized single-group workspace; personal desktop Runtime remains separate')
+      const contextResearch = options.contextResearchSince ? new LiveContextResearch(access, options.contextResearchSince) : undefined
+      let meetings: DurableMeetings, workflow: MemoryWorkflow | undefined
+      const blobs = await LocalBlobStore.open(options.blobRoot), artifacts = new DurableArtifacts({ store, scope: options.scope, blobs, requireWorkerBindings: true, authorize: (tx, actor, subject, op, version) => access.artifact(tx, actor, subject, op, version), checkSource: (actor, subject) => meetings.checkSource(actor, subject), evidence: (tx, actor, subject) => meetings.evidence(tx, actor, subject),
+        humanRevision: async (tx, manifest) => { await workflow?.stageRevision(tx, manifest) } })
+      if (options.memoryAuthority) workflow = new MemoryWorkflow({ store, scope: options.scope, access, artifacts, authority: options.memoryAuthority })
       const bot = { cli: options.cli, appId: config.installation.appId, botId: config.installation.botId, name: config.installation.name, brand: 'feishu' as const }
       const wire = options.wire ?? new CliFeishuWire(bot)
       if (!options.embedded) await wire.verify?.(AbortSignal.timeout(60_000))
@@ -143,28 +168,30 @@ export class CompanyServer {
           target: { kind: 'runner' as const, environmentId: options.remoteExecution!.environmentId, workspaceId: options.remoteExecution!.workspaceId },
         },
       }) : undefined
-      runtime = new AsyncTaskRuntime({ store, scope: options.scope, actorId: config.installation.operator,
+      runtime = new AsyncTaskRuntime({ contextResearch, store, scope: options.scope, actorId: config.installation.operator,
         authorize: async (tx, command) => ({ ...await access.authorize(tx, command), ...(prepareTicket ? { prepareTicket } : {}) }),
         requireWorkerBindings: true, reported: results.reported, deciding: (...args) => meetings.deciding(...args), decided: (...args) => meetings.decided(...args), concurrency: config.settings.executor.maxWorkers,
         assess: (...args) => backend!.assess(...args), work: (...args) => backend!.work(...args), stop: (...args) => backend!.stop(...args), delivery: feishuDelivery(access, wire),
         lanes: [{ kinds: ['product.result'], concurrency: 1, pool: { name: 'result-delivery', limit: 1 }, handle: context => results.deliver(context) },
+          ...(workflow ? [{ kinds: [memoryObserveKind], concurrency: 1, pool: { name: memoryObserveKind, limit: 1 }, handle: (context: import('./consumer.ts').JobContext) => workflow!.capture(context) }] : []),
           { kinds: ['product.assistant'], concurrency: 1, pool: { name: 'assistant-delivery', limit: 1 }, handle: context => assistant.deliver(context) },
           { kinds: ['meeting.discover', 'meeting.start'], concurrency: 1, pool: { name: 'recordings', limit: 1 }, handle: context => context.claim.kind === 'meeting.start' ? meetings.start(context) : meetings.discover(context) }] })
       meetings = new DurableMeetings({ store, scope: options.scope, access, wire, blobs, assistant, scratch: options.scratch, runtime: () => runtime! })
       access.taskGuard = (tx, actor, ticket) => meetings.authorize(tx, actor, ticket)
-      backend = await options.backend({ store, scope: options.scope, access, app: runtime.app, artifacts, scratch: options.scratch, meetings,
+      backend = await options.backend({ contextResearch, store, scope: options.scope, access, app: runtime.app, artifacts, scratch: options.scratch, meetings, memoryWorkflow: workflow,
         ...(remoteExecution ? { execution: remoteExecution.router, remoteExecution: options.remoteExecution } : {}) })
-      product = new StateProduct({ store, scope: options.scope, access, artifacts, results, runtime, meetings, wire, health: () => [{ id: 'feishu', state: service.sourceState }], recover: id => backend!.recover?.(id) ?? Promise.resolve() })
+      product = new StateProduct({ workerTeam: backend.supportsWorkerTeam, store, scope: options.scope, access, artifacts, results, runtime, meetings, wire, health: () => [{ id: 'feishu', state: service.sourceState }], recover: id => backend!.recover?.(id) ?? Promise.resolve() })
       const login = options.login ?? (consoleMode ? new OperatorLogin(store, options.scope, access, options.origin) : new FeishuLogin({ appId: config.installation.appId,
         appSecret: options.appSecret ?? (async () => { throw new AccessDenied('Feishu login secret reference not configured') }), redirectUri: `${options.origin}/auth/callback` }))
       const sessions = new ProductSessions(store, options.scope, access, login, undefined, options.loginMode === 'feishu' || options.loginMode === 'feishu-workbench')
-      const source = new DurableFeishuSource({ store, scope: options.scope, access, runtime, bot, wire, ...(options.embedded ? { leaseId: `subscription/${options.installationId}` } : {}), command: async (trigger, lease) => await meetings.receive(trigger, lease) || await assistant.receive(trigger, lease), health: (state, detail) => {
+      const source = new DurableFeishuSource({ contextResearch, store, scope: options.scope, access, runtime, bot, wire, ...(options.embedded ? { leaseId: `subscription/${options.installationId}` } : {}), command: async (trigger, lease) => await meetings.receive(trigger, lease) || await assistant.receive(trigger, lease), health: (state, detail) => {
         service.sourceState = state; service.sourceDetail = detail
         if (state === 'error') console.error(`Loom Feishu source error (${options.scope.spaceId}): ${detail}`)
       } })
       const workbench = new WorkbenchBotService({ store, scope: options.scope, access, installationId: options.installationId,
         secretRoot: options.botSecretRoot ?? join(options.blobRoot, '..', 'bot-secrets') })
       service = new CompanyServer(options, store, access, artifacts, results, runtime, product, sessions, source, backend, gateway, workbench, tlsGateway, options.gatewayHost)
+      service.memoryWorkflow = workflow
       return service
     } catch (error) { await tlsGateway?.stop().catch(() => {}); await runtime?.stop(); await backend?.close(); if (!options.store) await store.close(); throw error }
   }

@@ -1,23 +1,25 @@
 import React, { useEffect, useState } from 'react';
 import type { LoomProgress, LoomTask } from '../../../../src/app/loom-types';
 import { startLiveSync } from '../live-sync';
-import { api, duration, enc, message, when } from './api';
+import { duration, enc, message, when } from './api';
+import { useWorkspaceRequest } from './context';
 
 const eventStatus = { running: '进行中', done: '已完成', failed: '工具报错', interrupted: '已中断' };
 
 /** Polls the task's native activity every 3s; reading it never starts the task or a model call. */
 export function Progress({ task }: { task: LoomTask }) {
+  const request = useWorkspaceRequest();
   const [info, setInfo] = useState<LoomProgress | null>(null), [error, setError] = useState('');
   const [models, setModels] = useState(false), [all, setAll] = useState(false);
   useEffect(() => {
     setInfo(null); setError(''); setAll(false);
     const sync = startLiveSync({
-      load: signal => api<LoomProgress>(`/tasks/${enc(task.id)}/progress`, 'GET', undefined, signal),
+      load: signal => request<LoomProgress>(`/tasks/${enc(task.id)}/progress`, 'GET', undefined, signal),
       value: value => { setInfo(value); setError(''); },
       error: value => setError(message(value)),
     });
     return () => sync.stop();
-  }, [task.id, task.control.revision]);
+  }, [task.id, task.control.revision, request]);
 
   if (error) return <p className="lv-error" role="alert">执行进展读取失败：{error}</p>;
   if (!info) return <p className="lv-muted" role="status">正在读取执行进展…</p>;

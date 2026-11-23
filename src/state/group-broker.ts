@@ -6,18 +6,21 @@ import type { FeishuWire } from './feishu.ts'
 import type { ProductAccess } from './access.ts'
 import type { StateScope, StateStore, SessionLease } from './ports.ts'
 import { StateConflict } from './ports.ts'
-interface Subscription { queue: unknown[]; wake?: () => void; generation: number; consuming: boolean; live: boolean }
+import type { Trigger } from '../core/index.ts'
+interface Subscription { queue: unknown[]; wake?: () => void; generation: number; consuming: boolean; live: boolean; directActor?: string }
 /** Multiplexes only registered group events; overflow interrupts that subscription so durable history recovery runs again. */
 export class GroupEventBroker {
   private subscriptions = new Map<string, Subscription>()
   private generation = 0
   private connected = false
+  private incoming = new Set<Promise<void>>()
+  direct?: (trigger: Trigger) => Promise<void>
   get ready() { return this.connected }
   private owner = randomUUID()
   constructor(readonly wire: FeishuWire, private options: { store: StateStore; scope: StateScope; access: ProductAccess; appId: string; botId: string; maxPending?: number }) {}
-  subscribe(chatId: string): FeishuWire {
+  subscribe(chatId: string, directActor?: string): FeishuWire {
     if (this.subscriptions.has(chatId)) throw new StateConflict('A group already has a source subscription')
-    const state: Subscription = { queue: [], generation: this.generation, consuming: false, live: false }; this.subscriptions.set(chatId, state)
+    const state: Subscription = { queue: [], generation: this.generation, consuming: false, live: false, directActor }; this.subscriptions.set(chatId, state)
     const broker = this
     return {
       verify: async signal => {
@@ -51,6 +54,15 @@ export class GroupEventBroker {
     this.connected = false; this.generation++
     for (const state of this.subscriptions.values()) this.interrupt(state)
   }
+  private route(raw: unknown, trigger: Trigger) {
+    const state = this.subscriptions.get(String(trigger.meta.chatId))
+    if (!state || (trigger.meta.direct === true ? state.directActor !== trigger.actor.id : !!state.directActor)) return
+    if (state.queue.length >= (this.options.maxPending ?? 128)) { this.interrupt(state); return }
+    const queued = structuredClone(raw) as Record<string, unknown>
+    // History recovery retains the first committed representation of the message.
+    if (!state.live) queued.history = true
+    state.queue.push(queued); state.wake?.()
+  }
   async run(signal: AbortSignal) {
     const { store, scope, access, appId, botId } = this.options
     while (!signal.aborted) {
@@ -69,16 +81,12 @@ export class GroupEventBroker {
         for await (const raw of this.wire.events(connection.signal, () => { this.connected = true; for (const state of this.subscriptions.values()) state.wake?.() })) {
           connection.signal.throwIfAborted()
           const trigger = feishuTrigger(raw, botId, appId)
-          if (!trigger?.human || trigger.meta.direct === true) continue
-          const state = this.subscriptions.get(String(trigger.meta.chatId)); if (!state) continue
-          if (state.queue.length >= (this.options.maxPending ?? 128)) { this.interrupt(state); continue }
-          // A subscription is still reconciling durable history until its
-          // events() iterator signals readiness. Preserve the overlap in its
-          // queue, but mark it as recovery input so the source can keep the
-          // first committed representation when live/history payloads differ.
-          const queued = structuredClone(raw) as Record<string, unknown>
-          if (!state.live) queued.history = true
-          state.queue.push(queued); state.wake?.()
+          if (!trigger?.human) continue
+          if (trigger.meta.direct !== true) { this.route(raw, trigger); continue }
+          if (!this.direct || this.incoming.size >= (this.options.maxPending ?? 128)) continue
+          const pending = this.direct(trigger).then(() => { if (!connection.signal.aborted) this.route(raw, trigger) }, () => {})
+            .finally(() => this.incoming.delete(pending))
+          this.incoming.add(pending)
         }
       } catch { /* History watermark is not advanced by stream delivery; every subscription reconciles again. */ }
       finally {
@@ -87,5 +95,6 @@ export class GroupEventBroker {
       }
       if (!signal.aborted) await delay(1000, undefined, { signal }).catch(() => {})
     }
+    await Promise.allSettled(this.incoming)
   }
 }

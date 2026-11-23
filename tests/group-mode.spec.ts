@@ -225,7 +225,7 @@ it('refuses old personal source IDs and blocks mixed-context reports and exports
   const privateSource = event('private1', '私人资料不可进入群', { chat_type: 'p2p' })
   h.runtime.store.triggers.save(privateSource)
   await expect(h.runTool(h.runtime.masterId, 'orchestrator_read', { resource: `trigger/${privateSource.id}` })).rejects.toThrow('authorization')
-  await expect(h.runTool(h.runtime.masterId, 'orchestrator_eval', { trigger_id: privateSource.id })).rejects.toThrow('获授权主人')
+  await expect(h.runTool(h.runtime.masterId, 'orchestrator_eval', { trigger_id: privateSource.id })).rejects.toThrow('任务授权成员')
   await expect(h.runTool(h.runtime.masterId, 'orchestrator_eval_read', { trigger_id: ticket.origin.triggerId, resource: 'file', path: 'private.txt' })).rejects.toThrow('文件连接器')
   const current = h.runtime.store.tickets.get(ticket.id)!
   h.runtime.store.tickets.save({ ...current, inputs: [...current.inputs, { id: 'private-source', kind: 'trigger', triggerId: privateSource.id, at: privateSource.at }] })

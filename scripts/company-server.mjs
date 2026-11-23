@@ -17,8 +17,6 @@ try {
   if (!isAbsolute(profile ?? '') || !isAbsolute(harness ?? '')) throw new Error('Explicit private profile and installed Harness root required')
   const info = await lstat(profile)
   if (!info.isFile() || info.isSymbolicLink() || info.mode & 0o077 || await realpath(profile) !== resolve(profile)) throw new Error('Expected private canonical profile')
-  const pkg = JSON.parse(await readFile(join(harness, 'package.json'), 'utf8'))
-  if (pkg.name !== '@deepseek-ai/dsh' || pkg.version !== '0.2.1-rc.3') throw new Error('Company launcher requires pinned Harness rc.3')
   await profileModules(profile, resolve(dirname(fileURLToPath(import.meta.url)), '..'))
   await verifyProfileImports(JSON.parse(await readFile(profile, 'utf8')), profile, harness)
   const require = createRequire(join(harness, 'package.json'))

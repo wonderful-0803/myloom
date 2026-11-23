@@ -17,6 +17,7 @@ import type { DeliverySetting, ResultReceipt } from './app/result-delivery.ts'
 import type { CodexDailyRun } from './app/codex-daily.ts'
 import type { CodexHistoryAccess } from './app/codex-history.ts'
 import type { MeetingRecording, MeetingMessage } from './app/meetings.ts'
+import type { SpecialistBinding } from './worker-team.ts'
 import type { WorkbenchBotConnectionRecord } from './state/workbench.ts'
 
 /** Key of a KV record whose value has type `V`; a plain string represents an untyped key. */
@@ -44,6 +45,7 @@ export const KV = {
   /** Runtime: the main Session's ID. */
   runtime: { masterId: record<string>('master-id') },
   group: { reads: family<string[], [ticket: string]>('group-context-reads:') },
+  workerTeam: { binding: family<SpecialistBinding, [ticket: string]>('worker-specialist:') },
   meetings: { record: family<MeetingRecording, [id: string]>('meeting-recording:'), message: family<MeetingMessage, [id: string]>('meeting-message:') },
   /** Task control leases and operator handover history. */
   controls: { task: family<TaskControlState, [ticket: string]>('task-control:') },
@@ -69,7 +71,8 @@ export const KV = {
   /** Per-Source resolved display names mapping a named ID (such as a Feishu chat ID) to its display name. */
   sources: { labels: family<Record<string, string>, [source: string]>('source-labels:') },
   /** Feishu Workbench onboarding state. Secrets are kept in a private file, never in this KV record. */
-  workbench: { bot: record<WorkbenchBotConnectionRecord | undefined>('workbench-bot-connection') },
+  workbench: { guideSeen: family<{ seen: true }, [portalIdentity: string]>('workbench-intro-v1:'),
+    bot: record<WorkbenchBotConnectionRecord | undefined>('workbench-bot-connection') },
   /**
    * GitHub Source: notification cursor and pending retries; per-Issue/PR read cursor shared by notification and polled reads;
    * per-stream cursor, start times by kind, and ETag; default-branch CI state; and per-PR CI fingerprint and revision (`revision`

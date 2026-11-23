@@ -139,7 +139,7 @@ export const feishuKind: SourceKind<FeishuConfig> = {
       label: { zh: '立即同步', en: 'Sync now' },
       ready: part => !part.workspace && !!part.syncChat,
       async run(host, part, signal) {
-        if (part.workspace) throw new Error('共享主人名单由管理者选择，不从群成员自动扩充。')
+        if (part.workspace) throw new Error('群任务授权成员名单由管理者选择，不从群成员自动扩充。')
         const commands = sourceContext(host, feishuKind).commands.withSignal(signal)
         const chat = String(part.syncChat)
         const members = ['im', '+chat-members-list', '--chat-id', chat, '--member-types', 'user', '--page-all', '--page-limit', '0']

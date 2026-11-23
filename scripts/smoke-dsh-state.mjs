@@ -37,7 +37,7 @@ try {
   }
   for (const name of ['pg', 'zod', 'proper-lockfile']) await symlink(dirname(projectRequire.resolve(`${name}/package.json`)), join(folder, 'node_modules', name), 'dir')
   await writeFile(join(folder, 'package.json'), JSON.stringify({ type: 'module' }))
-  if (metadata) { await mkdir(join(folder, 'scripts')); await cp(new URL('./dsh-state-admin.mjs', import.meta.url), join(folder, 'scripts', 'dsh-state-admin.mjs')); await cp(new URL('./native-attachment-io.mjs', import.meta.url), join(folder, 'scripts', 'native-attachment-io.mjs')) }
+  if (metadata) { await mkdir(join(folder, 'scripts')); await cp(new URL('./dsh-state-admin.mjs', import.meta.url), join(folder, 'scripts', 'dsh-state-admin.mjs')); await cp(new URL('./company-profile-modules.mjs', import.meta.url), join(folder, 'scripts', 'company-profile-modules.mjs')); await cp(new URL('./native-attachment-io.mjs', import.meta.url), join(folder, 'scripts', 'native-attachment-io.mjs')) }
   const probe = metadata ? await readFile(new URL('./fixtures/dsh-metadata.mjs', import.meta.url), 'utf8') : managed ? await readFile(new URL('./fixtures/dsh-managed.mjs', import.meta.url), 'utf8') : `
 import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'

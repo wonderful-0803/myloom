@@ -1,6 +1,7 @@
 import React, { useId, useState } from 'react';
 import type { LoomDeliverySetting, LoomResultReceipt } from '../../../../src/app/loom-types';
-import { api, message, when } from './api';
+import { useWorkspaceRequest } from './context';
+import { message, when } from './api';
 
 type Mode = LoomDeliverySetting['mode'];
 const names: Record<Mode, string> = { default: '跟随默认', feishu: '发回飞书', none: '只留在 Loom', mail: '发到绑定邮箱' };
@@ -20,6 +21,7 @@ export function Delivery({ setting, receipts = [], task, version, disabled, save
   setting: LoomDeliverySetting; receipts?: LoomResultReceipt[]; task?: boolean; version?: number; disabled: boolean;
   save: (mode: Mode, revision: number, mailboxKey?: string) => Promise<void>; sendNow?: () => Promise<void>;
 }) {
+  const request = useWorkspaceRequest();
   const group = useId();
   const [pick, setPick] = useState<Mode | null>(null), [mailbox, setMailbox] = useState<{ address: string; key: string } | null>(null);
   const [busy, setBusy] = useState(false), [error, setError] = useState('');
@@ -41,7 +43,7 @@ export function Delivery({ setting, receipts = [], task, version, disabled, save
     </fieldset>
     {shown === 'mail' && <p className="lv-muted">
       {mailbox ? `将发至 ${mailbox.address}` : setting.address && !pick ? `已授权收件人 ${setting.address}` : '先核对绑定的本人邮箱，再保存授权。'}
-      {pick && <button type="button" className="lv-link" disabled={busy} onClick={() => void attempt(async () => setMailbox(await api('/delivery/mailbox', 'POST', {})))}>核对绑定邮箱</button>}
+      {pick && <button type="button" className="lv-link" disabled={busy} onClick={() => void attempt(async () => setMailbox(await request('/delivery/mailbox', 'POST', {})))}>核对绑定邮箱</button>}
     </p>}
     {pick && (pick !== setting.mode || pick === 'mail') && <div className="lv-actions">
       <button type="button" className="lv-btn is-primary" disabled={disabled || busy || (pick === 'mail' && !mailbox)}

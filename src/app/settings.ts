@@ -43,7 +43,7 @@ const BLOCKS: Record<'policy' | 'eval' | 'executor' | 'source', Block> = {
     guard: (current, candidate, origin) => {
       if (origin !== 'panel' && (JSON.stringify(current.policy.sources.feishu?.workspace) !== JSON.stringify(candidate.policy.sources.feishu?.workspace)
         || groupWorkspace(current) && JSON.stringify(current.policy) !== JSON.stringify(candidate.policy)))
-        throw new SettingsPermissionError('共享模式与主人授权只能由管理者修改。')
+        throw new SettingsPermissionError('共享模式与任务成员授权只能由管理者修改。')
       const delegated = (settings: SettingsValue) => settings.policy.rules.filter(rule => rule.delegation || rule.id.startsWith('loom-delegate-'))
       if (origin !== 'panel' && JSON.stringify(delegated(current)) !== JSON.stringify(delegated(candidate))) {
         throw new SettingsPermissionError('持续委托只能由本机所有者创建、修改或启停。')

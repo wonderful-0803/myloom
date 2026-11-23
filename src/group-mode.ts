@@ -9,7 +9,7 @@ export const GroupWorkspaceSchema = z.object({
   chatId: z.string().regex(/^oc_[A-Za-z0-9]+$/), name: z.string().max(60),
   masters: z.array(GroupMasterSchema).min(1).max(20).refine(items => new Set(items.map(item => item.id)).size === items.length),
   spaceId: z.uuid(), since: z.iso.datetime(),
-}).strict().refine(value => value.masters.some(person => person.id === value.operator), '管理者必须保留在主人名单中')
+}).strict().refine(value => value.masters.some(person => person.id === value.operator), '管理者必须保留在任务授权成员名单中')
 export type GroupWorkspace = z.infer<typeof GroupWorkspaceSchema>
 export function groupWorkspace(settings: Pick<Settings, 'policy'>): GroupWorkspace | undefined {
   const value = settings.policy.sources.feishu?.workspace

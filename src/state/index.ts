@@ -30,3 +30,8 @@ export * from './worker-sandbox.ts'
 export * from './worker-capabilities.ts'
 export * from './signals.ts'
 export * from './workbench.ts'
+export * from './personal-installations.ts'
+export { PersonalMemory } from './personal-memory.ts'
+export { MemoryPrivacyJournal } from './memory-privacy.ts'
+
+export { AppGroupAdmins } from './app-group-admins.ts'

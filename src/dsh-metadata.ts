@@ -15,7 +15,7 @@ export { sealNativeArchive, validateNativeArchive, nativeArchiveReport, importNa
 export type { NativeArchive, ArchiveSession, ArchiveUnit } from './dsh-state/archive.ts'
 export { nativeAttachmentReferences, checkedArchiveAttachments } from './dsh-state/attachments.ts'
 export type { ArchiveAttachment, NativeAttachmentIO } from './dsh-state/attachments.ts'
-export { RecoveryContractSchema } from './dsh-state/catalog.ts'
+export { RecoveryContractSchema, migrateHarnessVersion } from './dsh-state/catalog.ts'
 export type { RecoveryContract } from './dsh-state/catalog.ts'
 
 export const name = 'loom-dsh-metadata'

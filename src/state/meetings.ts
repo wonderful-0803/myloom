@@ -85,7 +85,7 @@ export class DurableMeetings {
           }
           if (timely && Date.parse(record.expiresAt) > now && ['checking', 'awaiting', 'started', 'transcribing'].includes(record.status)) {
             if (cancel.test(text)) {
-              await this.save(tx, { ...record, status: 'cancelled', detail: '主人在原线程取消。' })
+              await this.save(tx, { ...record, status: 'cancelled', detail: '任务授权成员在原线程取消。' })
               if (record.ticketId) {
                 const fence = await control(tx, record.ticketId)
                 if (fence.value.mode === 'agent') {
@@ -167,7 +167,7 @@ export class DurableMeetings {
     if (!record) return { state: 'done' }
     await job.assertCurrent()
     const decision = await this.options.runtime().app.decide({ id: `recording-start/${record.id}`, userId: record.trigger.actor.id }, record.trigger.id,
-      { kind: 'accept', title: `会议纪要 · ${record.file!.name}`, scope: '主人已在本录音原线程确认。先调用 orchestrator_transcribe_recording，再分页读取 ticket/<本任务ID>/recording-transcript，必须全部读完。仅依据录音整理讨论要点、明确决定、待办/负责人/截止时间和待确认项，引用 [S1 00:00] 时间。自动转写可能有误；未明确的身份与时间不得补造。提交完整纪要，Loom 发回原线程。', reason: '持续委托及原线程明确确认', rules: [record.ruleId] })
+      { kind: 'accept', title: `会议纪要 · ${record.file!.name}`, scope: '任务授权成员已在本录音原线程确认。先调用 orchestrator_transcribe_recording，再分页读取 ticket/<本任务ID>/recording-transcript，必须全部读完。仅依据录音整理讨论要点、明确决定、待办/负责人/截止时间和待确认项，引用 [S1 00:00] 时间。自动转写可能有误；未明确的身份与时间不得补造。提交完整纪要，Loom 发回原线程。', reason: '持续委托及原线程明确确认', rules: [record.ruleId] })
     if (!decision.ticketId) throw new StateConflict('Recording task was not accepted')
     return { state: 'done' }
   }

@@ -20,7 +20,7 @@ async function render(){
 it('requires recording-specific consent and saves the exact scope rather than silently enabling arbitrary files',async()=>{
  await render()
  expect(button('保存委托').disabled).toBe(true)
- expect(document.querySelector('[role="dialog"]')?.textContent).toContain('主人回复“需要”才创建任务并转写')
+ expect(document.querySelector('[role="dialog"]')?.textContent).toContain('任务授权成员回复“需要”才创建任务并转写')
  const consent=document.querySelector<HTMLInputElement>('.is-consent input')!
  await act(async()=>consent.click())
  expect(button('保存委托').disabled).toBe(false)
