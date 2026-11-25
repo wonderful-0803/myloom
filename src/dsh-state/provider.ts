@@ -1,7 +1,7 @@
 /** Opt-in native provider. No models, tools, workspace migration or company Runtime are started here. */
 import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
-import type { SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import { SessionAlreadyExistsError, SessionAlreadyOwnedError, SessionHandleClosedError, SessionPersistence, SessionPersistenceNotFoundError, SessionPersistenceRevision } from '@deepseek-ai/dsh-session-persistence'
 import type { SessionAccess, SessionHandle, SessionPersistenceCreateOptions, SessionPersistenceListOptions, SessionPersistenceOpenOptions, SessionPersistenceSnapshot, SessionPersistenceStatOptions } from '@deepseek-ai/dsh-session-persistence'
 import { validateScope } from '../state/ports.ts'
@@ -42,6 +42,12 @@ export class SqlSessionPersistence extends SessionPersistence {
   private bindings = new Set<NativeWriterBinding>()
   private metadata?: NativeMetadataAuthority
   private closeMetadata?: () => Promise<void>
+  private replacement?: (tx: StateTransaction, id: SessionId, event: SessionEvent) => Promise<void>
+  observeReplacements(observer: NonNullable<SqlSessionPersistence['replacement']>): () => void {
+    if (this.replacement) throw new Error('Native replacement observer already installed')
+    this.replacement = observer
+    return () => { if (this.replacement === observer) this.replacement = undefined }
+  }
   /** Installed by the explicit metadata plugin. Unmounting revokes the guard instead of silently falling back. */
   attachMetadata(authority: NativeMetadataAuthority): () => void {
     if (this.metadata || this.bindings.size) throw new Error('Mount native metadata before company compute starts')
@@ -67,7 +73,7 @@ export class SqlSessionPersistence extends SessionPersistence {
   private async claim(tx: StateTransaction, id: SessionId): Promise<{ lease: SessionLease; claimToken: string; binding?: NativeWriterBinding }> {
     const binding = borrowedWriter.getStore()
     if (binding && (binding.provider !== this.identity || binding.lease.sessionId !== id)) throw new Error('Native provider or Session differs from the borrowed lease')
-    if (!binding && id.startsWith('worker-') && await tx.get('ticket', id.slice('worker-'.length)))
+    if (!binding && (id.startsWith('loom-summary-') || id.startsWith('worker-') && await tx.get('ticket', id.slice('worker-'.length))))
       throw new SessionAlreadyOwnedError(id) // The raw Harness API must not bypass company guards/control by adopting a task Session.
     if (binding) await binding.assertCurrent(tx)
     const lease = binding?.lease ?? await tx.leases.acquire(id, `${this.instance}/${randomUUID()}`, this.options.ttlMs)
@@ -107,7 +113,8 @@ export class SqlSessionPersistence extends SessionPersistence {
     return operation
   }
   private adopt(log: NativeLog, access: SessionAccess, writer?: { lease: SessionLease; claimToken: string; binding?: NativeWriterBinding }): SqlSessionHandle {
-    const handle = new SqlSessionHandle({ ...this.options, claimToken: writer?.claimToken ?? '', binding: writer?.binding, release: handle => {
+    const handle = new SqlSessionHandle({ ...this.options, claimToken: writer?.claimToken ?? '', binding: writer?.binding,
+      replacement: async (tx, id, event) => { if (writer?.binding) await this.replacement?.(tx, id, event) }, release: handle => {
       this.handles.delete(handle)
       if (this.writers.get(handle.id) === handle) this.writers.delete(handle.id)
     }, failure: (id, error) => { writer?.binding?.fail(error); this.failure(id, error) } }, log.header.id, headerSnapshot(log.header), access, log.inheritedEventCount, writer?.lease)

@@ -172,6 +172,23 @@ it('pauses unfinished work, prevents new acceptance, and preserves history and d
   expect(h.runtime.controls.view(live.id).mode).toBe('paused')
 })
 
+it('deletes a standing delegation, retains history and rejects replay of the original creation', async () => {
+  const draft = input()
+  const id = await create(draft), done = await accept(event('delete1'), id)
+  await h.runTool(`worker-${done.id}`, 'orchestrator_report', { state: 'ready', summary: '已完成 R1。' })
+  const live = await accept(event('delete2'), id)
+  const before = revision(), path = `loom/delegations/${id}`
+  expect(await h.api('DELETE', path, { revision: before - 1 })).toMatchObject({ status: 409 })
+  const removed = await h.api('DELETE', path, { revision: before })
+  expect(removed).toMatchObject({ status: 200, body: { id, revision: before + 1 } })
+  expect(await h.api('DELETE', path, { revision: before })).toEqual(removed)
+  await h.runtime.idle()
+  await vi.waitFor(() => expect(h.runtime.controls.view(live.id).mode).toBe('paused'))
+  expect((await snapshot()).delegations).toEqual([])
+  expect(h.runtime.artifacts.get(done.id, MEMBER)?.body).toBe('已完成 R1。')
+  expect(await h.api('POST', 'loom/delegations', { ...draft, revision: revision() })).toMatchObject({ status: 409 })
+})
+
 it('refuses a pending candidate after the delegation is disabled and rechecks source authorization at the engine gate', async () => {
   const id = await create(), trigger = event('pending1')
   h.runtime.receive(trigger); await h.runtime.idle()

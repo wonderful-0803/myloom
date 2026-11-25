@@ -36,6 +36,7 @@ export class CompanyCapacity {
         await job.assertCurrent()
         return backend.work(request, job)
       }) ?? { state: 'retry', delayMs: 1000 },
+      ...(backend.groupSummary ? { groupSummary: input => this.useWorker(() => backend.groupSummary!(input)) } : {}),
       stop: (...args) => backend.stop(...args), close: () => backend.close(), recover: id => backend.recover?.(id) ?? Promise.resolve(),
     }
   }

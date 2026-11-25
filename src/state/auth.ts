@@ -3,7 +3,8 @@ import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { z } from 'zod'
 import { AccessDenied, ProductAccess } from './access.ts'
 import { hash } from './hash.ts'
-import type { StateScope, StateStore } from './ports.ts'
+import { StateConflict, type StateScope, type StateStore } from './ports.ts'
+import { reportText, reportTitle, type ImportedReportMaterial, type ReportDocument } from './report-import.ts'
 
 export interface LoginUser { openId: string; tenantKey: string; expiresIn: number; unionId?: string; name?: string }
 export interface LoginProvider {
@@ -11,7 +12,7 @@ export interface LoginProvider {
   exchange(code: string): Promise<LoginUser>
 }
 export interface LoginOptions { appId: string; appSecret(): Promise<string>; redirectUri: string; request?: typeof fetch }
-/** Official Feishu web OAuth endpoints; login identity only, no Drive/mail grant or refresh-token persistence. */
+/** Normal login requests identity. Report import uses a separate, one-use read grant. */
 export class FeishuLogin implements LoginProvider {
   constructor(private options: LoginOptions) {
     const callback = new URL(options.redirectUri)
@@ -22,22 +23,69 @@ export class FeishuLogin implements LoginProvider {
     url.search = new URLSearchParams({ app_id: this.options.appId, redirect_uri: this.options.redirectUri, state, response_type: 'code' }).toString()
     return url.href
   }
-  async exchange(code: string): Promise<LoginUser> {
+  documentAuthorization(state: string, challenge: string, kind: ReportDocument['kind']) {
+    const url = new URL('https://accounts.feishu.cn/open-apis/authen/v1/authorize')
+    url.search = new URLSearchParams({ client_id: this.options.appId, redirect_uri: this.options.redirectUri, state, response_type: 'code',
+      scope: 'docx:document:readonly' + (kind === 'wiki' ? ' wiki:wiki:readonly' : ''), code_challenge: challenge, code_challenge_method: 'S256' }).toString()
+    return url.href
+  }
+  private async grant(code: string, verifier?: string) {
     if (!code || code.length > 4096) throw new AccessDenied('Invalid login code')
     const request = this.options.request ?? fetch
     const tokenResponse = await request('https://open.feishu.cn/open-apis/authen/v2/oauth/token', { method: 'POST', redirect: 'error',
       signal: AbortSignal.timeout(15_000), headers: { 'content-type': 'application/json' }, body: JSON.stringify({ grant_type: 'authorization_code',
-        client_id: this.options.appId, client_secret: await this.options.appSecret(), code, redirect_uri: this.options.redirectUri }) })
+        client_id: this.options.appId, client_secret: await this.options.appSecret(), code, redirect_uri: this.options.redirectUri,
+        ...(verifier ? { code_verifier: verifier } : {}) }) })
     if (!tokenResponse.ok) throw new AccessDenied('Feishu login exchange failed')
     const token = z.object({ access_token: z.string().min(1), token_type: z.string().optional(), expires_in: z.number().positive() }).safeParse(await tokenResponse.json())
     if (!token.success) throw new AccessDenied('Feishu login token was not granted')
+    return token.data
+  }
+  private async identity(token: { access_token: string; expires_in: number }): Promise<LoginUser> {
+    const request = this.options.request ?? fetch
     const response = await request('https://open.feishu.cn/open-apis/authen/v1/user_info', { redirect: 'error', signal: AbortSignal.timeout(15_000),
-      headers: { authorization: `Bearer ${token.data.access_token}` } })
+      headers: { authorization: `Bearer ${token.access_token}` } })
     if (!response.ok) throw new AccessDenied('Feishu login identity lookup failed')
     const user = z.object({ code: z.literal(0), data: z.object({ open_id: z.string().regex(/^ou_[a-zA-Z0-9]+$/), tenant_key: z.string().min(1), union_id: z.string().nullish(), name: z.string().nullish() }) }).safeParse(await response.json())
     if (!user.success) throw new AccessDenied('Feishu login identity was not verified')
-    return { openId: user.data.data.open_id, tenantKey: user.data.data.tenant_key, expiresIn: token.data.expires_in,
+    return { openId: user.data.data.open_id, tenantKey: user.data.data.tenant_key, expiresIn: token.expires_in,
       ...(user.data.data.union_id ? { unionId: user.data.data.union_id } : {}), ...(user.data.data.name ? { name: user.data.data.name } : {}) }
+  }
+  async exchange(code: string): Promise<LoginUser> { return this.identity(await this.grant(code)) }
+
+  async readDocument(code: string, verifier: string, link: ReportDocument, expected: { actor: string; tenantKey: string }): Promise<ImportedReportMaterial> {
+    const token = await this.grant(code, verifier), user = await this.identity(token)
+    if (user.openId !== expected.actor || user.tenantKey !== expected.tenantKey) throw new AccessDenied('Document authorization identity mismatch')
+    const request = this.options.request ?? fetch
+    const read = async <T>(path: string, schema: z.ZodType<T>) => {
+      const response = await request('https://open.feishu.cn/open-apis/' + path, { redirect: 'error', signal: AbortSignal.timeout(15_000),
+        headers: { authorization: `Bearer ${token.access_token}` } })
+      if (!response.ok || !response.body) throw new AccessDenied('Document read permission not verified')
+      const reader = response.body.getReader(), chunks: Uint8Array[] = []
+      let size = 0
+      try {
+        for (;;) {
+          const { done, value } = await reader.read()
+          if (done) break
+          size += value.byteLength
+          if (size > 400_000) throw new StateConflict('飞书文档正文过长，请拆成几份再导入。')
+          chunks.push(value)
+        }
+      } finally { await reader.cancel().catch(() => {}) }
+      const result = z.object({ code: z.literal(0), data: schema }).safeParse(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+      if (!result.success) throw new AccessDenied('Document read permission not verified')
+      return result.data.data
+    }
+    let id = link.token
+    if (link.kind === 'wiki') {
+      const { node } = await read('wiki/v2/spaces/get_node?token=' + encodeURIComponent(id), z.object({ node: z.object({ obj_type: z.string(), obj_token: z.string().regex(/^[A-Za-z0-9]{6,128}$/) }) }))
+      if (node.obj_type !== 'docx') throw new StateConflict('该知识库链接没有指向新版云文档。')
+      id = node.obj_token
+    }
+    const endpoint = 'docx/v1/documents/' + encodeURIComponent(id)
+    const [meta, body] = await Promise.all([read(endpoint, z.object({ document: z.object({ title: z.string() }) })),
+      read(endpoint + '/raw_content', z.object({ content: z.string() }))])
+    return { title: reportTitle(meta.document.title), text: reportText(body.content), source: 'feishu', url: link.url }
   }
 }
 interface LoginState { kind: 'login'; browser: string; until: number; used: boolean; appId: string }

@@ -24,3 +24,21 @@ it('shows group and sender names on old messages, searches by sender, and handle
     expect(host.querySelector('article header strong')?.textContent).toBe('项目群 · 小林');
   } finally { await act(async () => root.unmount()); }
 });
+
+it('distinguishes unassigned work signals from an explicit request that was not accepted', async () => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const host = document.createElement('div'), root = createRoot(host);
+  const item = { chat:'oc_room', at:'2026-11-25T07:00:00Z', direct:false, decision:'ignore' };
+  const data = { mode:'auto', tasks:[], connection:{ chats:[] }, workspace:{ mode:'group' }, events:[
+    { ...item,id:'signal',text:'拟个上线清单',workSignal:true }, { ...item,id:'explicit',text:'@Friday 讨论一下',explicitRequest:true },
+  ] };
+  try {
+    await act(async () => root.render(<WorkspaceContext.Provider value={{data} as unknown as Workspace}><Inbox /></WorkspaceContext.Provider>));
+    expect(host.textContent).toContain('明确请求 · 未接单');
+    expect(host.textContent).toContain('工作信号 · 待授权');
+    const filter = [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(button => button.textContent === '工作信号')!;
+    await act(async () => filter.click());
+    expect(host.querySelectorAll('article')).toHaveLength(1);
+    expect(host.querySelector('article p')?.textContent).toBe('拟个上线清单');
+  } finally { await act(async () => root.unmount()); }
+});

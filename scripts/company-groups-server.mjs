@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { AppGroupAdmins } from '../lib/state.js'
+import { AppGroupAdmins, AccessDenied, FeishuLogin, GroupSummaries } from '../lib/state.js'
 /** Explicit multi-group company launcher. One bot connection, one native root per persisted workspace. */
 import { employeeRuntime } from './company-employee-runtime.mjs'
 import { parseArgs } from 'node:util'
@@ -12,10 +12,11 @@ import { profileModules, verifyProfileImports } from './company-profile-modules.
 import { PostgresStateStore, ProductAccess, CliFeishuWire, GroupEventBroker, CompanyGroups, CompanyCapacity, CompanyGatewayHost, PersonalMemory, MemoryPrivacyJournal, productHttp, groupCompanyConfig, initializeCompany } from '../lib/state.js'
 const { values } = parseArgs({ options: { profile: { type: 'string' }, 'harness-root': { type: 'string' }, 'groups-home': { type: 'string' }, help: { type: 'boolean' } } })
 const app = resolve(dirname(fileURLToPath(import.meta.url)), '..'), roots = [], lifetime = new AbortController()
-let store, groups, employees, memory, restoring, http, brokerRun, gatewayHost, stopping
+let store, groups, employees, memory, summaries, restoring, http, brokerRun, gatewayHost, stopping
 async function stop() {
   return stopping ??= (async () => {
-    lifetime.abort(); await restoring; await Promise.allSettled([brokerRun, employees?.close(), memory?.stop(), groups?.close(), gatewayHost?.stop(), new Promise(done => http ? http.close(done) : done())])
+    lifetime.abort(); await restoring; await summaries?.stop()
+    await Promise.allSettled([brokerRun, employees?.close(), memory?.stop(), groups?.close(), gatewayHost?.stop(), new Promise(done => http ? http.close(done) : done())])
     for (const root of roots.reverse()) { await root.get('loomCompany')?.stop().catch(() => {}); await root.fiber.dispose().catch(() => {}) }
     await store?.close()
   })()
@@ -61,13 +62,16 @@ try {
     const runningScopes = new Set(), workspaces = new Map(), privateRoots = new Map()
     const pilot = primaryConfig.origin.startsWith('https://') && ['feishu','feishu-workbench'].includes(primaryConfig.loginMode ?? 'feishu-workbench')
     let workspacesRestored = !pilot, primary
+    const foreground = async () => {
+      if (!workspacesRestored) return true
+      const backgrounds = ['personal.dream', 'workspace.dream']
+      if (memory && await store.transaction(memory.scope, tx => tx.jobs.hasForeground(backgrounds))) return true
+      for (const spaceId of runningScopes) if (await store.transaction({ ...scope, spaceId }, tx => tx.jobs.hasForeground(backgrounds))) return true
+      return false
+    }
     if (pilot) memory = new PersonalMemory({ store, portal: scope, appId: config.installation.appId, tenantKey: config.installation.tenantKey, capacity,
       privacy: await MemoryPrivacyJournal.open(join(home, 'personal-memory-privacy')),
-      foreground: async () => {
-        if (!workspacesRestored || await store.transaction(memory.scope, tx => tx.jobs.hasForeground('personal.dream'))) return true
-        for (const spaceId of runningScopes) if (await store.transaction({ ...scope, spaceId }, tx => tx.jobs.hasForeground('personal.dream'))) return true
-        return false
-      },
+      foreground,
       complete: input => primary.completePersonal(input),
       source: async origin => {
         const workflow = workspaces.get(origin.spaceId)
@@ -119,10 +123,11 @@ try {
       try {
         root = await boot('loom-company-group', selected, [], host => {
           provideCmdline(host, { args: ['--no-open'], exit: () => { throw Error('Unexpected CLI exit') } })
-          host.provide('loomCompanyHost', { wire: view, capacity, memoryAuthority: authority, direct,
+          host.provide('loomCompanyHost', { wire: view, capacity, foreground, memoryAuthority: authority, direct,
             ...(direct ? {} : employee ? { appSecret: employee.appSecret, contextSince: employee.since } : record.operator ? { contextSince: record.since } : gatewayHost ? { gatewayHost } : {}) })
         }, new URL('../package.json', import.meta.url).href)
         const server = root.get('loomCompany'); if (!server) throw Error('Company group entry did not activate')
+        if (server.product.options.workspaceMemory) console.log(`Workspace memory enabled for ${record.spaceId}`)
         runningScopes.add(record.spaceId)
         if (server.memoryWorkflow) workspaces.set(record.spaceId, server.memoryWorkflow)
         roots.push(root)
@@ -173,8 +178,36 @@ try {
       const binding = await memory.directBinding(identity)
       if (binding) return (await privateWorkspace(binding)).product
     } : undefined
+    if (pilot) {
+      const summaryDirectory = async (identity, installation) => {
+        if (identity.tenantKey !== config.installation.tenantKey) throw new AccessDenied('总结委托仅在当前企业内可用。')
+        if (installation === 'shared') return { actor: identity.actor, workspaces: groups }
+        if (!employees || (await employees.service.status(identity)).phase === 'bot') throw new AccessDenied('没有可用的独立机器人。')
+        return employees.service.directory(identity)
+      }
+      summaries = new GroupSummaries({ store, scope: { ...scope, spaceId: 'loom-personal-summaries' }, ready: () => workspacesRestored,
+        documents: new FeishuLogin({ appId: config.installation.appId, redirectUri: primaryConfig.origin + '/auth/callback', appSecret: async () => {
+          const secret = process.env[primaryConfig.appSecretEnv]
+          if (!secret) throw new AccessDenied('Feishu login secret reference not configured')
+          return secret
+        } }),
+        turn: input => primary.groupSummary(input), directory: {
+          choices: async identity => (await Promise.all(['shared','mine'].map(async installation => {
+            try {
+              const { actor, workspaces } = await summaryDirectory(identity, installation)
+              const directory = await workspaces.list(actor)
+              return directory.groups.filter(group => group.enabled).map(group => ({ workspace: group.spaceId, name: group.name, installation }))
+            } catch (error) { if (error instanceof AccessDenied) return []; throw error }
+          }))).flat(),
+          resolve: async (identity, source) => {
+            const { actor, workspaces } = await summaryDirectory(identity, source.installation)
+            return { actor, product: await workspaces.resolve(actor, source.workspace) }
+          },
+        },
+      })
+    }
     const handler = productHttp({ product: primary.product, sessions: primary.sessions.withMembership(actor => groups.authorize(actor), { allowIdentity: true }), origin: primaryConfig.origin,
-      assets: join(app, 'loom/dist/client'), operatorLogin: primaryConfig.loginMode === 'ssh-operator', localOperator: primaryConfig.loginMode === 'local-operator', workspaces: groups, admission, employees: employees?.service, memory,
+      assets: join(app, 'loom/dist/client'), operatorLogin: primaryConfig.loginMode === 'ssh-operator', localOperator: primaryConfig.loginMode === 'local-operator', workspaces: groups, admission, employees: employees?.service, memory, summaries,
       privateProduct, gateway: primary.gatewayHttpControl(), workbench: primary.workbenchHttpControl() })
     http = createServer((req, res) => {
       if (req.url === '/readyz') {
@@ -196,6 +229,7 @@ try {
       finally { workspacesRestored = true }
     })()
     memory?.start()
+    summaries?.start()
     for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => { void stop().then(() => { process.exitCode = 0 }, () => { process.exitCode = 1 }) })
     console.log('Loom multi-group host started; independent scopes, shared bot stream and bounded compute.')
   }

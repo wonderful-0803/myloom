@@ -33,5 +33,7 @@ export * from './workbench.ts'
 export * from './personal-installations.ts'
 export { PersonalMemory } from './personal-memory.ts'
 export { MemoryPrivacyJournal } from './memory-privacy.ts'
+export { WorkspaceMemory, workspaceDream } from './workspace-memory.ts'
+export { GroupSummaries } from './group-summaries.ts'
 
 export { AppGroupAdmins } from './app-group-admins.ts'

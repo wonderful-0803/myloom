@@ -72,6 +72,7 @@
     "docs/work-packages/DSH_STATE_B6.md",
     "scripts/company-server.mjs",
     "scripts/prepare-company-profile.mjs",
+    "scripts/workspace-compaction.mjs",
     "examples/loom-company.service",
     "scripts/company-login.mjs",
     "scripts/company-profile-modules.mjs",
@@ -152,7 +153,8 @@
     "company:groups:smoke": "node scripts/smoke-company-groups.mjs",
     "experiment:context-task:live:pg": "node scripts/replay-context-task-live-postgres.mjs",
     "experiment:dsh-rc3:live:pg": "node scripts/replay-dsh-rc3-live-postgres.mjs",
-    "experiment:context-opportunity:rc3:live:pg": "node scripts/replay-dsh-rc3-live-postgres.mjs --context-opportunity"
+    "experiment:context-opportunity:rc3:live:pg": "node scripts/replay-dsh-rc3-live-postgres.mjs --context-opportunity",
+    "experiment:workspace-memory:pg": "node scripts/replay-workspace-memory.mjs"
   },
   "engines": {
     "node": "^22.19.0 || >=24.0.0",

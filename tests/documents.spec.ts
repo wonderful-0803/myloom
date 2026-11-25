@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest'
 import { createRequire } from 'node:module'
 import { generateDocument, fileHash } from '../src/documents.ts'
+import { checkRecordingMinutes } from '../src/meeting-minutes.ts'
 const JSZip = createRequire(import.meta.resolve('docx'))('jszip')
 
 it('creates actual OOXML with Chinese headings, tables and references without fetching or embedding source URLs', async () => {
@@ -26,4 +27,10 @@ it('rejects paths, non-Word filenames, excessive structure and interrupted gener
   await expect(pending).rejects.toThrow('中断')
   const columns = Array.from({length:11},(_,i)=>`c${i}`).join('|')
   await expect(generateDocument('报告',`|${columns}|\n|${'---|'.repeat(11)}\n|${columns}|`,{format:'docx'},new AbortController().signal)).rejects.toThrow('未生成替代 TXT')
+})
+
+it('allows a short recording with no decisions or action items without filling in facts', () => {
+  const report = '## 讨论重点\n\n演示了当前原型。[S1 00:00]\n\n## 明确决定\n\n未提及。\n\n## 待办、负责人、截止时间\n\n未明确待办。\n\n## 待确认项\n\n未提及。'
+  expect(() => checkRecordingMinutes(report)).not.toThrow()
+  expect(() => checkRecordingMinutes(report.replace('[S1 00:00]', ''))).toThrow('时间引用')
 })

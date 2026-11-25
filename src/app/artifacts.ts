@@ -24,7 +24,8 @@ export interface ArtifactVersion {
   /** Explicitly published UTF-8 report, snapshotted here rather than read again at delivery time. */
   filename?: string
   file?: ArtifactFile
-  recording?: { sourceMessageId: string; audioHash: string; transcriptHash: string; duration: number; confirmedBy: string; consentTrigger: string }
+  recording?: { sourceMessageId: string; audioHash: string; transcriptHash: string; duration: number } &
+    ({ confirmedBy: string; consentTrigger: string } | { authorizedBy: string; sourceSender: string })
 }
 interface Host { store: Store; sources: SourceRegistry; controls: TaskControls
   recordingAllowed?(ticket: Ticket): boolean

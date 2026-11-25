@@ -16,8 +16,9 @@ import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 import { groupWorkspace } from '../../group-mode.ts'
 import { KV } from '../../kv.ts'
 import { checkWritingFinal } from '../../worker-team.ts'
-import { DocumentOutputSchema, finalDocument } from '../../document-format.ts'
+import { DocumentOutputSchema, finalDocument, recordingDocument } from '../../document-format.ts'
 import { generateDocument } from '../../documents.ts'
+import { checkRecordingMinutes } from '../../meeting-minutes.ts'
 
 export interface ExecutorToolsHost {
   readonly engine: Pick<EngineForExecutor, 'report' | 'reply' | 'markUnrelated' | 'handback' | 'followForContext'>
@@ -131,14 +132,18 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         if (args.artifact_file && args.state !== 'ready') throw new Error('Only a ready report can publish artifact_file')
         if (args.document && (args.state !== 'ready' || args.artifact_file)) throw new Error('Word 仅用于 ready 定稿，不能同时指定 artifact_file。')
         const role = host.store.get(KV.workerTeam.binding(ticketId))?.role
-        const output = args.state === 'ready' ? finalDocument(codex ? undefined : role, current.title, args.document) : undefined
+        const recording = !!host.meetings?.forTicket(ticketId)
+        const output = args.state === 'ready' ? recording ? recordingDocument(current.title) : finalDocument(codex ? undefined : role, current.title, args.document) : undefined
         if (args.state === 'ready' && host.artifacts?.requestedFormat(current) === 'docx' && !output) throw new Error('本任务明确要求 Word，请传 document={format:"docx",filename:"report.docx"}，summary 为完整正文。不能用 TXT 替代；不需要另开飞书权限。')
         const file = args.artifact_file ? host.artifacts?.readReportFile(current, args.artifact_file) : undefined
         if (args.artifact_file && !file) throw new Error('Report file publication is unavailable')
         if (args.state === 'ready' || args.state === 'progress') host.artifacts?.checkReport(current, args.artifact_version)
         const requirement = host.artifacts?.requirement(current)
         const body = file?.body ?? args.summary
-        if (args.state === 'ready') checkWritingFinal(role, body)
+        if (args.state === 'ready') {
+          if (recording) checkRecordingMinutes(body)
+          else checkWritingFinal(role, body)
+        }
         const document = output ? await generateDocument(current.title, body, output, signal) : undefined
         signal.throwIfAborted()
         // Claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and a recorded report always reaches the main Session.

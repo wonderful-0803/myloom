@@ -23,7 +23,11 @@ function setup(employee: boolean) {
     if (init.method && init.method !== 'GET') writes.push({ path: url, body: JSON.parse(String(init.body)) });
     else reads.push(url);
     if (path === '/auth/session') return response({ csrf: 'test' });
-    if (path.endsWith('/personal/status')) return response({ guideSeen: true, phase: 'workspace', spaceId: 'same-space', sharedSpaceId: 'same-space', admissionRole: 'member' });
+    if (path.endsWith('/personal/guide')) {
+      expect(u.search).toBe('');
+      return response({ guideSeen:true, guideKey:'test-round' });
+    }
+    if (path.endsWith('/personal/status')) return response({ phase: 'workspace', spaceId: 'same-space', sharedSpaceId: 'same-space', admissionRole: 'member' });
     if (path === '/workspaces') {
       expect(scope).toBeNull();
       return response({ groups: !mine && revoked ? [] : [group(name)] });

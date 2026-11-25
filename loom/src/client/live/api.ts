@@ -68,18 +68,20 @@ export type Tone = 'run' | 'wait' | 'attn' | 'done' | 'off';
 
 /** One label per task, in the order a person cares about: control first, then outcome, then execution. */
 export function taskState(task: LoomTask, paused: boolean): { label: string; tone: Tone } {
+  if (task.awaitingDeadline) return { label: '待确认时间', tone: 'attn' };
+  if (task.deadlinePending) return { label: '待定时执行', tone: 'wait' };
   if (task.control.mode !== 'agent') return { label: controlName[task.control.mode], tone: task.control.mode === 'human' ? 'attn' : 'wait' };
   if (task.completed) return { label: '已完成', tone: 'done' };
   if (task.status === 'blocked') return { label: '需要处理', tone: 'attn' };
   if (task.status === 'ended') return { label: '已结束', tone: 'off' };
-  if (paused) return { label: '等待后台恢复', tone: 'wait' };
+  if (paused && !task.summaryRun) return { label: '等待后台恢复', tone: 'wait' };
   if (task.executionState === 'queued') return { label: '等待 Worker', tone: 'wait' };
   if (task.executionState === 'waiting') return { label: '等待补充', tone: 'wait' };
   return { label: '执行中', tone: 'run' };
 }
 
 export function needsYou(task: LoomTask) {
-  return task.status === 'blocked' || task.control.mode === 'human' || task.control.mode === 'taking_over';
+  return task.awaitingDeadline === true || task.status === 'blocked' || task.control.mode === 'human' || task.control.mode === 'taking_over';
 }
 
 export function when(at: number | string, full = true) {

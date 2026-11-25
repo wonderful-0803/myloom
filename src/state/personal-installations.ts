@@ -18,6 +18,8 @@ export interface EmployeeBot {
 }
 interface BotPermissions { verifiedByList: boolean; requested: string[] }
 interface Pending { permissions: BotPermissions; appId: string; botId: string; name: string; secretRef: string; browser: string; state: string; until: number; exchanging?: boolean }
+// Change only when a new one-time guide is intentionally issued to all employees.
+const guideRound = '3'
 export interface PersonalOptions {
   store: StateStore; scope: StateScope; portalAppId: string; verifier: Pick<WorkbenchHttpControl, 'verify'>
   secrets: { save(secret: string): Promise<string>; read(ref: string): Promise<string>; remove(ref: string): Promise<void> }
@@ -38,19 +40,29 @@ export class PersonalInstallations {
     if (!bot || bot.owner !== id.actor || bot.installation.tenantKey !== id.tenantKey) throw new StateConflict('请先连接自己的机器人并确认飞书身份。')
     return bot
   }
+  private guideKey(id: PortalIdentity) {
+    return hash([this.options.portalAppId,id.tenantKey,id.actor,guideRound])
+  }
+  async guideStatus(id: PortalIdentity) {
+    const guideKey = this.guideKey(id)
+    const guideSeen = await this.options.store.transaction(this.options.scope, async tx => !!await tx.get('kv',KV.workbench.guideSeen(guideKey)))
+    return { guideKey, guideSeen }
+  }
   async status(id: PortalIdentity) {
-    const owner = this.owner(id)
+    const guideKey = this.guideKey(id)
     return this.options.store.transaction(this.options.scope, async tx => {
-      const bot = (await tx.get<EmployeeBot>('installation', owner))?.value
-      const guideSeen = !!await tx.get('kv', KV.workbench.guideSeen(owner))
-      return { guideSeen, guideKey: hash([this.options.portalAppId, id.tenantKey, id.actor]), phase: bot?.first ? 'workspace' : bot ? 'group' : 'bot', name: bot?.installation.name, permissions: bot?.permissions, appId: bot?.installation.appId, spaceId: bot?.first?.group.spaceId }
+      const bot = (await tx.get<EmployeeBot>('installation',this.owner(id)))?.value
+      const guideSeen = !!await tx.get('kv',KV.workbench.guideSeen(guideKey))
+      return { guideKey, guideSeen, phase: bot?.first ? 'workspace' : bot ? 'group' : 'bot', name: bot?.installation.name,
+        permissions: bot?.permissions, appId: bot?.installation.appId, spaceId: bot?.first?.group.spaceId }
     })
   }
-  async dismissGuide(id: PortalIdentity) {
+  async dismissGuide(id: PortalIdentity, guideKey: string) {
+    if (guideKey !== this.guideKey(id)) throw new StateConflict('使用指南已更新，请刷新页面。')
     return this.options.store.transaction(this.options.scope, async tx => {
-      const key = KV.workbench.guideSeen(this.owner(id))
+      const key = KV.workbench.guideSeen(guideKey)
       if (!await tx.get('kv', key)) await tx.put('kv', key, { seen: true }, 0)
-      return { guideSeen: true }
+      return { guideKey, guideSeen: true }
     })
   }
   async begin(id: PortalIdentity, raw: unknown) {

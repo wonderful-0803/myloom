@@ -127,6 +127,7 @@ export class MemoryWorkflow {
     }
   }
   async forTurn(ticketId: string, actor: string, role: SpecialistBinding['role'], requestId: string, signal: AbortSignal) {
+    if (role === 'summary') return
     const { access, store, scope, authority } = this.options, memory = authority.memory()
     if (!memory || authority.active && !await authority.active()) return
     const identity = await authority.identity(actor)

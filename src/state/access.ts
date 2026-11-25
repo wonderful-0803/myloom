@@ -1,7 +1,7 @@
 /** Server-owned installation, current settings and resource authorization. Browser parameters never select scope. */
 import { z } from 'zod'
 import type { Ticket, Trigger } from '../core/index.ts'
-import { groupMaster, groupWorkspace, inGroup } from '../group-mode.ts'
+import { GROUP_BRIEF_RULE, groupMaster, groupWorkspace, inGroup } from '../group-mode.ts'
 import { SettingsSchema, settingsPolicy } from '../policy.ts'
 import type { Settings } from '../policy.ts'
 import { feishuKind } from '../sources/feishu.ts'
@@ -13,6 +13,7 @@ import type { StateTransaction } from './ports.ts'
 import { StateConflict } from './ports.ts'
 import { hash } from './hash.ts'
 import { bytesHash } from './blobs.ts'
+import { groupHistoryRecord, type GroupHistoryGrant } from './group-history.ts'
 
 export const InstallationSchema = z.object({ id: z.string().min(1).max(200), appId: z.string().regex(/^cli_[a-zA-Z0-9]+$/),
   botId: z.string().min(1), tenantKey: z.string().min(1), operator: z.string().regex(/^ou_[a-zA-Z0-9]+$/), enabled: z.boolean(),
@@ -56,6 +57,7 @@ export class ProductAccess {
     const group = groupWorkspace(settings)
     if (group && group.spaceId !== tx.scope.spaceId) throw new AccessDenied('Configured group space differs from the external state scope')
     if (group && group.operator !== installation.operator) throw new AccessDenied('Installation operator mapping changed')
+    if (group && !settings.policy.rules.some(rule => rule.id === GROUP_BRIEF_RULE.id)) settings.policy.rules.push(GROUP_BRIEF_RULE)
     return { installation, settings, registry, group, row, policy: settingsPolicy(settings, registry) }
   }
   async user(tx: StateTransaction, actor: string, operator = false) {
@@ -69,8 +71,16 @@ export class ProductAccess {
   async source(tx: StateTransaction, actor: string, trigger: Trigger): Promise<void> {
     const config = await this.user(tx, actor)
     if (trigger.source !== 'feishu' || !config.registry.scope({ source: trigger.source, meta: trigger.meta }).listened
-      || (config.group ? !inGroup(trigger, config.group) || Date.parse(trigger.at) < Date.parse(config.group.since) : !!trigger.meta.loomSpace))
+      || (config.group ? !inGroup(trigger, config.group) : !!trigger.meta.loomSpace))
       throw new AccessDenied('Source is outside the current authorized workspace')
+    if (config.group && Date.parse(trigger.at) < Date.parse(config.group.since)) {
+      const id = trigger.meta.historyImport
+      const grant = typeof id === 'string' && /^[a-f0-9]{64}$/.test(id)
+        ? (await tx.get<GroupHistoryGrant>('source-state', groupHistoryRecord(id)))?.value : undefined
+      if (!grant || !trigger.human || grant.chatId !== config.group.chatId || grant.groupSince !== config.group.since
+        || grant.appId !== config.installation.appId || grant.botId !== config.installation.botId
+        || trigger.at < grant.start || trigger.at >= grant.end) throw new AccessDenied('Source precedes the authorized workspace')
+    }
     if (this.direct && (trigger.meta.direct !== true || trigger.meta.chatId !== this.direct.chatId || trigger.actor.id !== this.direct.actor))
       throw new AccessDenied('Private chat identity changed')
   }
@@ -129,6 +139,7 @@ export class ProductAccess {
     if (command.ticketId) await this.ticket(tx, command.userId, command.ticketId)
     if (command.triggerId) {
       const trigger = (await tx.get<Trigger>('trigger', command.triggerId))?.value
+      if ((command.name === 'receive' || command.name === 'decide') && trigger?.meta.historyImport) throw new AccessDenied('Imported history is context only')
       if (trigger) await this.source(tx, command.userId, trigger)
     }
     return { policy: () => config.policy, scope: config.registry }

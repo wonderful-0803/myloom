@@ -1,9 +1,91 @@
-import { createContext, useContext, useId, useState } from 'react';
-import { api, message } from './api';
+import { createContext, useCallback, useContext, useEffect, useId, useRef, useState } from 'react';
+import { message, scopedApi } from './api';
+import { startLiveSync } from '../live-sync';
 import { Sheet } from './ui';
-import { GroupPicker } from './GroupPicker';
-import { requestId } from './request-id';
-import { guideCopy as copy } from './usage-guide-copy';
+import { guideCopy as copy, type PracticePage } from './usage-guide-copy';
+
+type GuideStatus = { guideKey: string; guideSeen: boolean };
+const portal = scopedApi({ installation:'shared' });
+const receiptKey = (key: string) => 'loom-guide-pending:' + key;
+
+export function useGuideRound(enabled: boolean) {
+  const [status,setStatus] = useState<GuideStatus>();
+  const [acknowledged,setAcknowledged] = useState<string>();
+  const pending = useRef<{ key: string; saved: Promise<boolean> }>();
+  const key = status?.guideKey;
+  let local = false;
+  try { local = !!key && localStorage.getItem(receiptKey(key))==='1'; } catch { /* Optional browser fallback. */ }
+  const put = useCallback((key: string) => {
+    if (pending.current?.key===key) return pending.current.saved;
+    const abort = new AbortController(), timeout = window.setTimeout(() => abort.abort(),4500);
+    const saved = portal<GuideStatus>('/workbench/personal/dismiss-guide','POST',{ guideKey:key },abort.signal).then(next => {
+      setStatus(current => current?.guideKey===key ? next : current);
+      try { localStorage.removeItem(receiptKey(key)); } catch { /* Server owns the receipt. */ }
+      return true;
+    }, () => false).finally(() => {
+      window.clearTimeout(timeout);
+      if (pending.current?.key===key) pending.current = undefined;
+    });
+    pending.current = {key,saved};
+    return saved;
+  }, []);
+
+  useEffect(() => {
+    if (!enabled) return;
+    let retry: number | undefined;
+    const live = startLiveSync({
+      load: signal => portal<GuideStatus>('/workbench/personal/guide','GET',undefined,signal),
+      value: next => {
+        window.clearTimeout(retry);
+        setStatus(current => current?.guideKey===next.guideKey && current.guideSeen ? current : next);
+      },
+      error: () => {
+        window.clearTimeout(retry);
+        retry = window.setTimeout(() => { void live.refresh(); },5000);
+      },
+      interval:60_000,timeout:8000,
+    });
+    const refresh = () => { void live.refresh(); };
+    window.addEventListener('online',refresh);
+    window.addEventListener('pageshow',refresh);
+    return () => {
+      live.stop(); window.clearTimeout(retry);
+      window.removeEventListener('online',refresh);
+      window.removeEventListener('pageshow',refresh);
+    };
+  }, [enabled]);
+  useEffect(() => {
+    if (!key) return;
+    const sync = (event: StorageEvent) => { if (event.key===receiptKey(key) && event.newValue==='1') setAcknowledged(key); };
+    window.addEventListener('storage',sync);
+    return () => window.removeEventListener('storage',sync);
+  }, [key]);
+
+  const seen = !!key && (!!status?.guideSeen || local || acknowledged===key);
+  useEffect(() => {
+    if (!key || status?.guideSeen || !seen) return;
+    const retry = () => { void put(key); };
+    retry();
+    window.addEventListener('online',retry);
+    window.addEventListener('focus',retry);
+    return () => {
+      window.removeEventListener('online',retry);
+      window.removeEventListener('focus',retry);
+    };
+  }, [key, status?.guideSeen, seen, put]);
+
+  const dismiss = async () => {
+    if (!key || seen) return true;
+    let cached = false;
+    try {
+      localStorage.setItem(receiptKey(key),'1');
+      setAcknowledged(key);
+      cached = true;
+    } catch { /* Wait for the server if the WebView disables local storage. */ }
+    return await put(key) || cached;
+  };
+  return { key, seen, dismiss };
+}
 
 export const OpenGuide = createContext<(() => void) | undefined>(undefined);
 export function GuideLauncher() {
@@ -11,54 +93,21 @@ export function GuideLauncher() {
   return open ? <button type="button" className="lv-btn" onClick={open}>{copy.reopen}</button> : null;
 }
 
-type ExitPage = typeof copy.destinations[number]['page'];
-export function UsageGuide({ canRegister, hasWorkspace, preview = false, onClose }: {
-  canRegister: boolean; hasWorkspace: boolean; preview?: boolean; onClose: (space?: string, page?: ExitPage) => void;
-}) {
-  const [step, setStep] = useState(0), [group, setGroup] = useState(''), [space, setSpace] = useState('');
-  const [mode, setMode] = useState<'observe' | 'auto'>('observe'), [key, setKey] = useState(requestId);
-  const [busy, setBusy] = useState(false), [error, setError] = useState(''), [copied, setCopied] = useState(false);
-  const connecting = !preview && canRegister && !hasWorkspace && !space;
-  const close = (page?: ExitPage) => { if (!busy) onClose(space || undefined,page); };
-  function go(next: number) { setError(''); setStep(next); }
-  async function connect() {
+export const GuidePracticeContext = createContext<{ page: PracticePage; go(page: PracticePage): void; finish(): Promise<void> } | null>(null);
+
+export function UsageGuide({ onStart, onClose }: { onStart(): void; onClose(): Promise<void> }) {
+  const [busy,setBusy] = useState(false), [error,setError] = useState('');
+  const close = async () => {
+    if (busy) return;
     setBusy(true); setError('');
-    try {
-      const result = await api<{spaceId: string}>('/workspaces','POST',{reference:group.trim(),mode,requestId:key});
-      setSpace(result.spaceId); go(2);
-    } catch (cause) { setError(message(cause)); }
+    try { await onClose(); } catch (cause) { setError(message(cause)); }
     finally { setBusy(false); }
-  }
-  const current = copy.steps[step]!;
-  return <Sheet kind="dialog" title={current.title}
-    eyebrow={(preview ? copy.previewTitle : copy.progress)+' · '+(step+1)+' / '+copy.steps.length} onClose={()=>close()}
-    actions={<>
-      <button type="button" className="lv-link" disabled={busy} onClick={()=>close()}>{copy.skip}</button>
-      {step > 0 && <button type="button" className="lv-btn" disabled={busy} onClick={()=>go(step-1)}>{copy.back}</button>}
-      {step === 1 && connecting && group.trim() ? <button type="button" className="lv-btn is-primary" disabled={busy} onClick={()=>void connect()}>{busy ? copy.registering : copy.register}</button>
-        : <button type="button" className="lv-btn is-primary" onClick={()=>step === 3 ? close() : go(step+1)}>{step === 3 ? copy.finish : copy.next}</button>}
-    </>}>
-    <div className="lv-tour" aria-live="polite">
-      {step === 0 && <p>{copy.purpose}</p>}
-      <p>{step === 0 && preview ? copy.previewGroupHint : step === 0 && !connecting ? hasWorkspace || space ? copy.connected : copy.member : current.body}</p>
-      {preview && step === 0 && <label className="lv-field">{copy.previewGroup}
-        <select className="lv-input" value={group} onChange={e => setGroup(e.target.value)}>
-          <option value="">{copy.pickExample}</option><option value="example">{copy.exampleGroup}</option>
-        </select></label>}
-      {connecting && <div hidden={step !== 0}><GroupPicker value={group} onChange={value=>{ setGroup(value); setKey(requestId()); }} /></div>}
-      {step === 1 && <>
-        <p className="lv-fine">{preview ? copy.previewMode : connecting && group.trim() ? copy.access : hasWorkspace || space ? copy.alreadyConfigured : copy.preview}</p>
-        <div className="lv-mode-options">{(['observe','auto'] as const).map(value=>
-          <label key={value}><input type="radio" name="guide-mode" disabled={busy} checked={mode===value} onChange={()=>{setMode(value);setKey(requestId());}} />{copy[value]}</label>)}</div>
-        <p className="lv-tour-example">{mode === 'observe' ? copy.observeResult : copy.autoResult}</p>
-      </>}
-      {step === 2 && <>
-        <blockquote className="lv-tour-example">{copy.example}</blockquote>
-        <button type="button" className="lv-btn" onClick={async ()=>{ try { await navigator.clipboard.writeText(copy.example); setCopied(true); setError(''); } catch {setError(copy.copyFallback);} }}>{copied ? copy.copied : copy.copy}</button>
-      </>}
-      {step === 3 && <div className="lv-tour-places">{copy.destinations.map(item=><div key={item.page}>
-        {hasWorkspace || space ? <button type="button" className="lv-link" onClick={()=>close(item.page)}>{item.label} →</button> : <strong>{item.label}</strong>}
-        <p>{item.detail}</p></div>)}</div>}
+  };
+  return <Sheet kind="dialog" title={copy.welcome} onClose={() => void close()} actions={<>
+    <button type="button" className="lv-link" disabled={busy} onClick={() => void close()}>{copy.skip}</button>
+    <button type="button" className="lv-btn is-primary" disabled={busy} onClick={onStart}>{copy.start}</button>
+  </>}>
+    <div className="lv-tour"><p>{copy.purpose}</p><p className="lv-fine">{copy.simulated}</p>
       {error && <p role="alert" className="lv-error">{error}</p>}
     </div>
   </Sheet>;

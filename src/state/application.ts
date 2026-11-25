@@ -29,7 +29,7 @@ export interface AsyncOrchestratorOptions {
   requireWorkerBindings?: boolean
   /** Persist follow-on intents in the SAME report transaction. Must not perform external I/O. */
   reported?(tx: StateTransaction, ticket: Ticket, report: WorkerReport): Promise<void>
-  deciding?(tx: StateTransaction, triggerId: string, outcome: Outcome): Promise<void>
+  deciding?(tx: StateTransaction, triggerId: string, outcome: Outcome): Promise<void | Outcome>
   decided?(tx: StateTransaction, decision: Decision): Promise<void>
 }
 type Root = Parameters<DomainUnit['load']>[1][number]
@@ -149,7 +149,7 @@ export class AsyncOrchestrator {
     outcome = structuredClone(outcome)
     return this.command({ ...identity, name: 'decide', triggerId }, { triggerId, outcome }, [{ family: 'trigger', id: triggerId },
       ...outcome.kind === 'stop' ? [{ family: 'ticket' as const, id: outcome.ticketId }] : []], async (engine, tx) => {
-        await this.options.deciding?.(tx, triggerId, outcome)
+        outcome = await this.options.deciding?.(tx, triggerId, outcome) ?? outcome
         if (outcome.kind === 'accept' && outcome.audit?.contextOpportunity && !this.options.contextResearch)
           outcome = { kind: 'ignore', evalId: outcome.evalId, reason: '此工作空间已关闭讨论机会判断' }
         const result = this.options.contextResearch && outcome.kind === 'accept' && outcome.rules?.includes('office-research')

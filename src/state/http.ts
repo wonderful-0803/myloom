@@ -12,6 +12,7 @@ import type { PersonalInstallations } from './personal-installations.ts'
 import type { AppGroupAdmins } from './app-group-admins.ts'
 import type { WorkbenchHttpControl } from './workbench.ts'
 import type { MemoryIdentity, PersonalMemory } from './personal-memory.ts'
+import { importedSummaryBodyBytes, type GroupSummaries } from './group-summaries.ts'
 
 export interface WorkspaceDirectory {
   list(actor: string): Promise<unknown>; resolve(actor: string, id?: string): Promise<StateProduct>
@@ -26,7 +27,7 @@ export interface GatewayHttpControl {
   devices(actor: string): Promise<unknown>
   revoke(actor: string, deviceId: string): Promise<unknown>
 }
-export interface ProductHttpOptions { product: StateProduct; sessions: ProductSessions; origin: string; assets: string; development?: boolean; admission?: AppGroupAdmins; operatorLogin?: boolean; localOperator?: boolean; workspaces?: WorkspaceDirectory; gateway?: GatewayHttpControl; workbench?: WorkbenchHttpControl; employees?: PersonalInstallations; memory?: PersonalMemory
+export interface ProductHttpOptions { product: StateProduct; sessions: ProductSessions; origin: string; assets: string; development?: boolean; admission?: AppGroupAdmins; operatorLogin?: boolean; localOperator?: boolean; workspaces?: WorkspaceDirectory; gateway?: GatewayHttpControl; workbench?: WorkbenchHttpControl; employees?: PersonalInstallations; memory?: PersonalMemory; summaries?: GroupSummaries
   privateProduct?(identity: MemoryIdentity): Promise<StateProduct | undefined> }
 /** Invalid JSON/size, distinct from an unavailable database. */
 class InvalidBody extends Error {}
@@ -40,9 +41,9 @@ function cookie(req: IncomingMessage, name: string): string | undefined {
 function json(res: ServerResponse, status: number, value: unknown) {
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' }); res.end(JSON.stringify(value))
 }
-async function body(req: IncomingMessage) {
+async function body(req: IncomingMessage, limit = 160_000) {
   const chunks: Buffer[] = []; let length = 0
-  for await (const chunk of req) { length += chunk.length; if (length > 160_000) throw new InvalidBody('Request too large'); chunks.push(Buffer.from(chunk)) }
+  for await (const chunk of req) { length += chunk.length; if (length > limit) throw new InvalidBody('Request too large'); chunks.push(Buffer.from(chunk)) }
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown } catch { throw new InvalidBody('Invalid JSON body') }
 }
 export function productHttp(options: ProductHttpOptions) {
@@ -52,7 +53,7 @@ export function productHttp(options: ProductHttpOptions) {
   if (origin.origin !== options.origin || origin.username || origin.password || origin.protocol !== 'https:' && !((options.development || options.operatorLogin || options.localOperator) && origin.hostname === '127.0.0.1' && origin.protocol === 'http:')) throw new Error('Product origin must be explicit HTTPS')
   if (options.admission && (!options.employees || !options.workspaces)) throw new Error('Shared admission requires the employee portal and workspace directory')
   if (options.employees && (options.localOperator || options.operatorLogin || origin.protocol !== 'https:')) throw new Error('Employee setup requires verified Feishu HTTPS login')
-  if (options.memory && (options.localOperator || options.operatorLogin)) throw new Error('Personal memory requires portal login')
+  if ((options.memory || options.summaries) && (options.localOperator || options.operatorLogin)) throw new Error('Personal workbench features require portal login')
   const secure = origin.protocol === 'https:', sessionName = secure ? '__Host-loom_session' : 'loom_session', browserName = secure ? '__Host-loom_login' : 'loom_login'
   const setCookie = (name: string, value: string, age: number) => `${name}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${age}${secure ? '; Secure' : ''}`
   const authenticate = (token?: string, csrf?: string, enforceMembership = true) => options.localOperator ? options.sessions.localOperator(csrf) : options.sessions.authenticate(token, csrf, enforceMembership)
@@ -98,6 +99,18 @@ export function productHttp(options: ProductHttpOptions) {
       }
       if (!options.operatorLogin && url.pathname === '/auth/callback' && method === 'GET') {
         const state = url.searchParams.get('state') ?? ''
+        if (options.summaries && state.startsWith('summary-import.')) {
+          const identity = await authenticate(cookie(req, sessionName), undefined, false)
+          let query: string
+          try {
+            const result = await options.summaries.finishDocumentImport(identity, identity.csrf, state.slice('summary-import.'.length), url.searchParams.get('code') ?? '')
+            query = 'reportImport=' + encodeURIComponent(result.id)
+          } catch (error) {
+            const reason = error instanceof StateConflict ? error.message : '无法导入飞书文档。请确认使用同一飞书账号、有权读取原文档，并已开通工作台的文档只读权限。'
+            query = 'reportImportError=' + encodeURIComponent(reason)
+          }
+          res.writeHead(302, { location:'/orchestrator/loom/?'+query+'#board', 'cache-control':'no-store' }); res.end(); return
+        }
         if (options.employees && state.startsWith('employee.')) {
           const identity = await authenticate(cookie(req, sessionName), undefined, false)
           try { await options.admission?.require(identity.actor, true); await options.employees.confirm(identity, state, url.searchParams.get('code') ?? '') }
@@ -130,6 +143,23 @@ export function productHttp(options: ProductHttpOptions) {
         const path = url.pathname.slice(prefix.length).split('/').filter(Boolean).map(decodeURIComponent)
         const requestId = write ? z.string().min(8).max(200).parse(req.headers['idempotency-key']) : 'read'
         if (path[0] === 'workbench') {
+          if (path[1] === 'summaries' && options.summaries) {
+            if ([...url.searchParams.keys()].some(key => key !== 'before' && key !== 'report') || url.searchParams.size > 1)
+              throw new AccessDenied('个人看板根据当前飞书身份读取。')
+            const service = options.summaries
+            const id = path[2]
+            if (method === 'GET' && path.length === 2) { json(res, 200, await service.board(session)); return }
+            if (method === 'POST' && path.length === 3 && id === 'import' && !url.search) {
+              json(res, 202, await service.importReport(session, session.csrf, await body(req, importedSummaryBodyBytes), requestId)); return
+            }
+            if (method === 'GET' && path.length === 3 && id === 'runs' && !url.search) { json(res, 200, await service.runs(session)); return }
+            if (method === 'POST' && path.length === 2) { json(res, 200, await service.save(session, await body(req), requestId)); return }
+            if (method === 'PUT' && path.length === 3) { json(res, 200, await service.save(session, await body(req), requestId, id)); return }
+            if (method === 'DELETE' && path.length === 3 && id !== 'runs' && !url.search) { json(res, 200, await service.remove(session, id!, await body(req), requestId)); return }
+            if (method === 'GET' && path.length === 3) { json(res, 200, await service.report(session, id!, url.searchParams.get('before') ?? undefined, url.searchParams.get('report') ?? undefined)); return }
+            if (method === 'PUT' && path.length === 4 && path[3] === 'progress' && !url.search) { json(res, 200, await service.editProgress(session, id!, await body(req), requestId)); return }
+            json(res, 404, { error: 'Not found' }); return
+          }
           if (path[1] === 'memory' && options.memory) {
             if (url.search) throw new AccessDenied('Personal memory uses only the signed-in portal identity')
             const memory = options.memory
@@ -173,12 +203,14 @@ export function productHttp(options: ProductHttpOptions) {
           }
           if (path[1] === 'personal' && options.employees && path.length === 3) {
             const service = options.employees
+            if (['guide','dismiss-guide'].includes(path[2]!) && url.search) throw new AccessDenied('使用指南按当前飞书账号管理。')
+            if (method === 'GET' && path[2] === 'guide') { json(res, 200, await service.guideStatus(session)); return }
             if (method === 'GET' && path[2] === 'status') { const personal = await service.status(session)
               const shared = options.workspaces ? await options.workspaces.list(session.actor) as { groups: {spaceId: string}[]; admissionRole?: string } : { groups: [] }
               json(res, 200, { ...personal, sharedSpaceId: shared.groups[0]?.spaceId, admissionRole: shared.admissionRole }); return }
             if (method === 'POST' && path[2] === 'dismiss-guide') {
-              z.object({}).strict().parse(await body(req))
-              json(res, 200, await service.dismissGuide(session)); return
+              const { guideKey } = z.object({ guideKey:z.string().regex(/^[a-f0-9]{64}$/) }).strict().parse(await body(req))
+              json(res, 200, await service.dismissGuide(session,guideKey)); return
             }
             if (['bind','activate','chats'].includes(path[2]!)) await options.admission?.require(session.actor, write)
             if (method === 'POST' && path[2] === 'bind') { json(res, 200, await service.begin(session, await body(req))); return }
@@ -240,7 +272,7 @@ export function productHttp(options: ProductHttpOptions) {
         const asset = url.pathname.slice('/orchestrator/loom'.length).replace(/^\//, '') || 'index.html'
         if (asset !== 'index.html' && !/^assets\/[a-zA-Z0-9_.-]+\.(js|css|png)$/.test(asset)) { json(res, 404, { error: 'Not found' }); return }
         let bytes = await readFile(join(options.assets, asset))
-        if (asset === 'index.html') bytes = Buffer.from(bytes.toString('utf8').replace('<head>', `<head><meta name="loom-product-server" content="1">${options.employees ? '<meta name="loom-employee-setup" content="1">' : ''}${options.workspaces ? '<meta name="loom-multiple-groups" content="1">' : ''}${options.memory ? '<meta name="loom-personal-memory" content="1">' : ''}`))
+        if (asset === 'index.html') bytes = Buffer.from(bytes.toString('utf8').replace('<head>', `<head><meta name="loom-product-server" content="1">${options.employees ? '<meta name="loom-employee-setup" content="1">' : ''}${options.workspaces ? '<meta name="loom-multiple-groups" content="1">' : ''}${options.memory ? '<meta name="loom-personal-memory" content="1">' : ''}${options.summaries ? '<meta name="loom-group-summaries" content="1">' : ''}`))
         res.writeHead(200, { 'content-type': asset.endsWith('.png') ? 'image/png' : asset.endsWith('.js') ? 'text/javascript; charset=utf-8' : asset.endsWith('.css') ? 'text/css; charset=utf-8' : 'text/html; charset=utf-8',
           'cache-control': 'no-store', 'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'self'" })
         res.end(method === 'HEAD' ? undefined : bytes); return

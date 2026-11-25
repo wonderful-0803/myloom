@@ -127,6 +127,11 @@
 
 .lv-memory-sheet .lv-btn, .lv-memory-sheet .lv-icon-btn { min-height: 44px; }
 .lv-memory-sheet .lv-icon-btn { min-width: 44px; }
+.lv-workspace-memory-list .lv-row { min-height: 44px; }
+.lv-workspace-memory-list .lv-row { width: 100%; }
+.lv-workspace-memory-list .lv-row-main { gap: 4px; }
+.lv-workspace-memory-sheet .lv-memory-preference p { white-space: pre-wrap; }
+.lv-workspace-memory-sheet .lv-memory-timeline a { width: fit-content; min-height: 44px; display: inline-flex; align-items: center; }
 .lv-memory-sheet .lv-btn.is-danger { background: var(--lv-bad-wash); border-color: currentColor; color: var(--lv-bad); }
 .lv-memory-sheet .lv-sheet-body { min-height: 0; }
 .lv-memory-form textarea { resize: vertical; min-height: 68px; }

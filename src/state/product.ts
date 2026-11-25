@@ -30,8 +30,11 @@ import { StateConflict } from './ports.ts'
 import { Reconciliation, reconcileOutcome } from './recovery.ts'
 import type { StateScope, StateStore, StateTransaction } from './ports.ts'
 import type { FeishuSignal } from './signals.ts'
+import type { WorkspaceMemory } from './workspace-memory.ts'
+import type { GroupHistory } from './group-history.ts'
+import type { DeadlineRequests } from './deadlines.ts'
 
-export interface ProductOptions { workerTeam?: boolean; store: StateStore; scope: StateScope; access: ProductAccess; runtime: AsyncTaskRuntime; artifacts: DurableArtifacts; results?: DurableResults; meetings?: DurableMeetings; wire?: FeishuWire; health?(): { id: string; state: string }[]; recover?(ticketId: string): Promise<void> }
+export interface ProductOptions { workerTeam?: boolean; workspaceMemory?: WorkspaceMemory; groupHistory?: GroupHistory; deadlines?: DeadlineRequests; store: StateStore; scope: StateScope; access: ProductAccess; runtime: AsyncTaskRuntime; artifacts: DurableArtifacts; results?: DurableResults; meetings?: DurableMeetings; wire?: FeishuWire; health?(): { id: string; state: string }[]; recover?(ticketId: string): Promise<void> }
 const rev = z.number().int().nonnegative()
 /** Product boundary with explicit authenticated actor, bounded reads and atomic versioned writes. */
 export class StateProduct {
@@ -85,8 +88,20 @@ export class StateProduct {
       const signalRows = await tx.scan<FeishuSignal>('audit', { relation: 'signal.feishu', recent: true, limit: 100 })
       const signals = new Map(signalRows.map(row => [row.value.triggerId, row.value.kind]))
       const triggers = await tx.scan<Trigger>('trigger', { recent: true, limit: 100 }), events: LoomSnapshot['events'] = []
+      const deadlines = await this.options.deadlines?.list(tx, actor) ?? []
+      const bySource = new Map(deadlines.map(item => [item.triggerId, item]))
+      for (const { id, original, title, at, quote, question, questionId, prompt, scheduledAt, dueAt, confirmedVia, ticketId, url } of deadlines) {
+        const start = scheduledAt ?? (!ticketId ? dueAt : undefined)
+        const deadline = { id, title, original, at, quote, question, questionId, prompt, scheduledAt: start, dueAt, confirmedVia, url }
+        if (ticketId) {
+          const task = tasks.find(task => task.id === ticketId)
+          if (task) task.deadline = deadline
+        } else tasks.push({ id, title, description: original, deadline, awaitingDeadline: !start, deadlinePending: true, status: 'open', completed: false,
+          executionState: 'queued', createdAt: Date.parse(at), updatedAt: Date.parse(at), summary: '', ruleIds: [], control: { mode: 'agent', revision: 0, pending: 0 } })
+      }
       const threads = new Map<string, Thread | undefined>()
       for (const row of triggers) {
+        if (row.value.meta.deadlineRequest) continue
         try { await access.source(tx, actor, row.value) } catch (error) { if (error instanceof AccessDenied) continue; throw error }
         const disposition = (await tx.get<TriggerDisposition & { contextOnly?: boolean }>('disposition', row.id))?.value
         const decision = disposition?.decisionId ? (await tx.get<Decision>('decision', disposition.decisionId))?.value : undefined
@@ -101,10 +116,14 @@ export class StateProduct {
             batched = thread.evaluating.triggerIds.length > 1
           } else if (thread?.pending.includes(row.id)) processing = 'queued'
         }
+        const deadline = bySource.get(row.id)
         events.push({ id: row.id, text: row.value.text, at: row.value.at, chat: String(row.value.meta.chatId ?? ''), direct: row.value.meta.direct === true,
-          actor: row.value.actor.id, contextOnly: disposition?.contextOnly === true, observed: !decision || decision.audit?.would_accept === true,
+          ...(deadline ? { receivedDeadline: true } : {}), ...(decision?.strength === 'explicit' && !row.value.meta.recordingId ? { explicitRequest: true } : {}),
+          ...(decision?.kind === 'ignore' && decision.audit?.workSignal === true ? { workSignal: true } : {}),
+          actor: typeof row.value.meta.groupSignalSender === 'string' ? row.value.meta.groupSignalSender : row.value.actor.id,
+          contextOnly: disposition?.contextOnly === true, ...(row.value.meta.historyImport ? { importedHistory: true } : {}), observed: !decision || decision.audit?.would_accept === true,
           decision: decision?.kind, processing, ...(inputKind && inputKind !== 'message' ? { inputKind } : {}), ...(batched ? { batched } : {}),
-          taskIds: [...new Set([...disposition?.fanout ?? [], ...decision?.ticketId ? [decision.ticketId] : []])] })
+          taskIds: [...new Set([...disposition?.fanout ?? [], ...decision?.ticketId ? [decision.ticketId] : [], ...deadline ? [deadline.ticketId ?? deadline.id] : []])] })
       }
       const resultReceipts: LoomSnapshot['resultDeliveries'] = []
       for (const row of await tx.scan<LoomSnapshot['resultDeliveries'][number]>('kv', { relation: 'results.receipt', recent: true, limit: 100 })) {
@@ -114,6 +133,8 @@ export class StateProduct {
       return { identity: { uid: actor, tenantKey: config.installation.tenantKey }, at: new Date(await tx.now()).toISOString(), paused: settings.paused, mode: settings.eval.mode,
         model: settings.executor.model?.model ?? 'Harness default',
         workspace: { mode: config.group ? 'group' : 'personal', operator: config.installation.operator, revision: config.row.value.revision, scopeFixed: true, canManage: actor === config.installation.operator,
+          ...(this.options.workspaceMemory && config.group ? { memoryAvailable: true } : {}),
+          ...(this.options.groupHistory && config.group && settings.sources.feishu?.enabled ? { historyAvailable: true } : {}),
           ...(config.group ? { group: { chatId: config.group.chatId, name: config.group.name, masters: config.group.masters } } : {}) },
         automation: { revision: config.row.value.revision, maxWorkers: settings.executor.maxWorkers, timeoutSeconds: settings.eval.timeoutSeconds },
         delivery: this.options.results ? (await this.options.results.viewIn(tx, actor)).setting : { mode: config.group ? 'feishu' : 'default', effectiveMode: 'feishu', revision: 0 }, resultDeliveries: resultReceipts,
@@ -205,6 +226,7 @@ export class StateProduct {
       if (id && (!old?.delegation || old.delegation.owner !== actor)) throw new AccessDenied('Delegation is unavailable')
       if (!id && (toggle || !('requestId' in input) || !input.requestId)) throw new Error('Creation requestId required')
       const ruleId = id ?? `loom-delegate-${key('standing', creationId!).slice(0, 20)}`
+      if (!id && await tx.get('kv', KV.delegations.removed(ruleId))) throw new StateConflict('该委托已删除，请重新打开新建表单。')
       if (!old && settings.policy.rules.filter(rule => rule.delegation?.owner === actor).length >= 20) throw new Error('At most 20 delegations per owner')
       let rule: Rule
       if (toggle) rule = { ...old!, enabled: input.enabled, delegation: { ...old!.delegation!, updatedAt: at, ...(input.enabled ? { since: at } : {}) } }
@@ -224,11 +246,36 @@ export class StateProduct {
         if (existing.delegation?.owner !== actor || existing.delegation.initialHash !== rule.delegation?.initialHash) throw new StateConflict('Delegation request reused with changed content')
         return { id: ruleId, revision: config.row.value.revision, replay: true }
       }
+      if (!old && rule.delegation?.meeting) throw new StateConflict('新录音由当前工作空间自动处理，无需新建录音委托。')
       settings.policy.rules = [...settings.policy.rules.filter(value => value.id !== ruleId), rule]
       await tx.put('delegation', ruleId, rule, (await tx.get('delegation', ruleId))?.revision ?? 0, { relation: actor, active: rule.enabled })
       return { id: ruleId, ...await this.save(tx, actor, input.revision, settings) }
     })
     this.options.runtime.consumer.kick(); return result
+  }
+  private async removeDelegation(actor: string, id: string, body: unknown) {
+    RuleSchema.shape.id.parse(id)
+    const { revision } = z.object({ revision: rev }).strict().parse(body)
+    const result = await this.tx(async tx => {
+      const config = await this.options.access.user(tx, actor), rules = config.settings.policy.rules
+      const groupSpace = config.group?.spaceId, marker = KV.delegations.removed(id)
+      const removed = (await tx.get<{ owner: string; groupSpace?: string; revision: number }>('kv', marker))?.value
+      const authority = removed ?? rules.find(rule => rule.id === id)?.delegation
+      if (authority?.owner !== actor || authority.groupSpace !== groupSpace) throw new AccessDenied('Delegation is unavailable')
+      if (removed) {
+        if (revision !== removed.revision - 1) throw new StateConflict('委托已删除，请刷新列表。')
+        return { id, revision: removed.revision, message: '委托已删除。' }
+      }
+      if (revision !== config.row.value.revision) throw new StateConflict('委托列表已更新，请关闭弹窗后重新确认。')
+      const settings = { ...config.settings, policy: { ...config.settings.policy, rules: rules.filter(rule => rule.id !== id) } }
+      const saved = await this.save(tx, actor, revision, settings)
+      const row = await tx.get('delegation', id)
+      if (row) await tx.remove('delegation', id, row.revision)
+      await tx.put('kv', marker, { owner: actor, groupSpace, revision: saved.revision }, 0)
+      return { id, revision: saved.revision, message: '委托已删除。' }
+    })
+    this.options.runtime.consumer.kick()
+    return result
   }
   private async members(actor: string, chatId: string) {
     const before = await this.tx(tx => this.options.access.user(tx, actor, true))
@@ -241,6 +288,24 @@ export class StateProduct {
   async handle(actor: string, method: string, path: string[], query: Record<string, string>, body: unknown, requestId: string) {
     const [kind, id, action] = path, identity = { id: requestId, userId: actor }
     if (method === 'GET' && !kind) return this.snapshot(actor, query.after)
+    if (kind === 'deadlines' && id && path.length === 2 && method === 'POST' && this.options.deadlines)
+      return this.options.deadlines.manual(actor, id, body)
+    if (kind === 'group-history' && path.length === 1 && this.options.groupHistory) {
+      if (method === 'GET') return this.options.groupHistory.status(actor)
+      if (method === 'POST') {
+        const view = await this.options.groupHistory.start(actor, body, requestId)
+        this.options.runtime.consumer.kick()
+        return view
+      }
+    }
+    if (kind === 'group-history' && id === 'messages' && path.length === 2 && method === 'GET' && this.options.groupHistory)
+      return this.options.groupHistory.messages(actor, query.before)
+    const workspaceMemory = this.options.workspaceMemory
+    if (kind === 'workspace-memory' && workspaceMemory) {
+      if (method === 'GET' && path.length === 1) return workspaceMemory.list(actor, query.after)
+      if (method === 'GET' && path.length === 2) return workspaceMemory.detail(actor, id!)
+      if (method === 'POST' && path.length === 2) return workspaceMemory.change(actor, id!, body, requestId)
+    }
     if (method === 'GET' && kind === 'workspace' && id === 'members') return { members: await this.members(actor, z.string().regex(/^oc_[A-Za-z0-9]+$/).parse(query.chatId)) }
     if (method === 'GET' && kind === 'workspace' && !id) return (await this.snapshot(actor)).workspace
     if (method === 'PUT' && kind === 'workspace' && id === 'source') {
@@ -317,6 +382,7 @@ export class StateProduct {
         return this.save(tx, actor, input.revision, settings) })
     }
     if (kind === 'delegations' && (method === 'POST' || method === 'PUT' || method === 'PATCH')) return this.delegation(actor, id, body, method === 'PATCH')
+    if (kind === 'delegations' && method === 'DELETE' && id && path.length === 2) return this.removeDelegation(actor, id, body)
     if ((method === 'PATCH' && kind === 'mode') || method === 'PUT' && kind === 'automation') {
       const input = z.object({ revision: rev, mode: z.enum(['off', 'observe', 'auto']) }).strict().parse(body)
       return this.tx(async tx => { const config = await this.options.access.user(tx, actor, true); const settings = structuredClone(config.settings); settings.eval.mode = input.mode; return this.save(tx, actor, input.revision, settings) })

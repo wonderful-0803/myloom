@@ -1,12 +1,14 @@
 import { createContext, useEffect, useState, type ReactNode } from 'react';
 import { api, message } from './api';
 import { GroupSpaces } from './GroupSpaces';
-import { OpenGuide, GuideLauncher, UsageGuide, GroupModeHelp } from './UsageGuide';
+import { OpenGuide, GuideLauncher, UsageGuide, GroupModeHelp, GuidePracticeContext, useGuideRound } from './UsageGuide';
+import type { PracticePage } from './usage-guide-copy';
 import { Alert, Panel } from './ui';
 import { memoryEnabled, PersonalMemoryPanel } from './Memory';
+import { summaryEnabled } from './SummaryRuns';
 import type { WorkbenchCapability } from './WorkbenchSetup';
 const logo = new URL('./loom-mark.png', import.meta.url).href;
-type Status = { guideSeen?: boolean; guideKey?: string; admissionRole?: 'administrator' | 'member' | 'unavailable'; appId?: string; permissions?: { verifiedByList: boolean; requested: string[] }; phase: 'bot' | 'group' | 'workspace'; name?: string; spaceId?: string; sharedSpaceId?: string };
+type Status = { admissionRole?: 'administrator' | 'member' | 'unavailable'; appId?: string; permissions?: { verifiedByList: boolean; requested: string[] }; phase: 'bot' | 'group' | 'workspace'; name?: string; spaceId?: string; sharedSpaceId?: string };
 const base = '/workbench/personal/';
 export const HasPersonalWorkspace = createContext(false);
 export const employeeEnabled = () => !!document.querySelector('meta[name="loom-employee-setup"]');
@@ -18,61 +20,66 @@ function enter(spaceId: string, mine: boolean, page = 'workspaces') {
 
 export function EmployeeEntry({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<Status>(), [error, setError] = useState(''), [retry, setRetry] = useState(0);
-  const [guideOpen, setGuideOpen] = useState(() => location.hash === '#guide'), [dismissed, setDismissed] = useState(false);
+  const [pageHash, setPageHash] = useState(() => location.hash);
+  const [guideOpen, setGuideOpen] = useState(() => location.hash === '#guide');
+  const [practice,setPractice] = useState<{ guideKey: string; page: PracticePage; returnTo: string }>();
+  const enabled = employeeEnabled();
+  const round = useGuideRound(enabled);
   const query = new URLSearchParams(location.search);
   const personal = memoryEnabled() && query.get('personal') === '1';
   useEffect(() => {
-    if (!employeeEnabled() || personal) return;
+    if (!enabled || personal) return;
     const abort = new AbortController();
-    void api<Status>(base + 'status', 'GET', undefined, abort.signal).then(setStatus, cause => { if (!abort.signal.aborted) setError(message(cause)); });
+    void api<Status>(base + 'status', 'GET', undefined, abort.signal).then(next => {
+      if (!abort.signal.aborted) setStatus(next);
+    }, cause => { if (!abort.signal.aborted) setError(message(cause)); });
     return () => abort.abort();
-  }, [personal, retry]);
+  }, [enabled, personal, retry]);
   useEffect(() => {
-    const onHash = () => { setGuideOpen(location.hash === '#guide'); };
+    const onHash = () => { setPageHash(location.hash); setGuideOpen(location.hash === '#guide'); };
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
-  const setup = query.has('setup'), mine = query.get('installation') === 'mine';
-  const redirect = !personal && !setup && !mine && !query.has('workspace') ? status?.spaceId : undefined;
   useEffect(() => {
+    if (!practice || practice.guideKey === round.key) return;
+    history.replaceState(null, '', practice.returnTo);
+    setPractice(undefined);
+    setGuideOpen(false);
+  }, [practice, round.key]);
+  const setup = query.has('setup'), mine = query.get('installation') === 'mine';
+  const boardView = summaryEnabled() && pageHash === '#board';
+  const redirect = !boardView && !personal && !setup && !mine && !query.has('workspace') ? status?.spaceId : undefined;
+  useEffect(() => {
+    if (practice) return;
     if (redirect) enter(redirect, true, location.hash.slice(1) || 'workspaces');
-    else if (mine && status?.admissionRole && status.phase !== 'workspace') location.replace('/orchestrator/loom/');
-  }, [redirect, mine, status]);
-  const key = status?.guideKey && 'loom-guide-dismissed:' + status.guideKey;
-  let seenLocally = false;
-  try { seenLocally = !!key && localStorage.getItem(key) === '1'; } catch { /* Storage may be unavailable inside Feishu. */ }
-  const guideAvailable = typeof status?.guideSeen === 'boolean';
-  const showGuide = guideAvailable && !redirect && (guideOpen || (!dismissed && !seenLocally && !status?.guideSeen));
+    else if (!boardView && mine && status?.admissionRole && status.phase !== 'workspace') location.replace('/orchestrator/loom/');
+  }, [redirect, mine, status, practice, boardView]);
+  const showGuide = !!round.key && !practice && !redirect && (guideOpen || !round.seen);
   const workspace = mine ? status?.spaceId : status?.sharedSpaceId;
 
-  // A local acknowledgement keeps dismissal effective through navigation or a temporary network failure.
-  useEffect(() => {
-    if (status?.guideSeen !== false || !(dismissed || seenLocally)) return;
-    const save = () => { void api(base + 'dismiss-guide','POST',{}).then(() => {
-      setStatus(current => current && {...current, guideSeen:true});
-      try { if (key) localStorage.removeItem(key); } catch { /* Optional fallback. */ }
-    }, () => {}); };
-    save();
-    window.addEventListener('online',save);
-    return () => window.removeEventListener('online',save);
-  }, [status?.guideSeen, dismissed, seenLocally, key]);
-
-  const closeGuide = (space?: string, page?: string) => {
-    if (key && !status?.guideSeen) { try { localStorage.setItem(key,'1'); } catch { /* Server persists the choice. */ } }
-    if (location.hash === '#guide') history.replaceState(null, '', location.pathname + location.search + '#workspaces');
-    setGuideOpen(false); setDismissed(true);
-    if (space) enter(space,false,page);
-    else if (page && workspace) {
-      if (!setup && query.has('workspace')) location.hash = page;
-      else enter(workspace,mine,page);
-    }
+  const closeGuide = async () => {
+    if (!await round.dismiss()) throw new Error('暂时无法保存本轮引导状态，请联网后重试。');
+    if (practice) history.replaceState(null,'',practice.returnTo);
+    else if (location.hash === '#guide') history.replaceState(null,'','#workspaces');
+    setPractice(undefined);
+    setGuideOpen(false);
   };
-  if (!employeeEnabled()) return <>{children}</>;
-  if (personal) return <div className="lv-app"><header className="lv-top"><div className="lv-top-in">
-    <a className="lv-brand" href={location.pathname}><img src={logo} width="30" height="30" alt="" />Loom<i>.</i></a>
-  </div></header><main className="lv-main"><h1>个人空间</h1><PersonalMemoryPanel /></main></div>;
-  return <OpenGuide.Provider value={guideAvailable ? () => setGuideOpen(true) : undefined}>
-    {status && !setup && !redirect && workspace ? <HasPersonalWorkspace.Provider value={status.phase === 'workspace'}>{children}</HasPersonalWorkspace.Provider> : <div className="lv-app"><header className="lv-top"><div className="lv-top-in"><strong className="lv-brand"><img src={logo} width="30" height="30" alt="" />Loom<i>.</i></strong></div></header>
+  const startPractice = () => {
+    if (!round.key) return;
+    const returnTo = location.pathname + location.search + (location.hash==='#guide' ? '#workspaces' : location.hash);
+    history.replaceState(null,'','#workspaces');
+    setPractice({ guideKey:round.key,page:'workspaces',returnTo });
+  };
+  if (!enabled) return <>{children}</>;
+  if (practice && practice.guideKey === round.key) return <GuidePracticeContext.Provider value={{ page:practice.page, finish:closeGuide, go: page => {
+    history.replaceState(null,'','#'+page);
+    setPractice({ ...practice,page });
+  } }}>{children}</GuidePracticeContext.Provider>;
+  return <OpenGuide.Provider value={round.key ? () => setGuideOpen(true) : undefined}>
+    {personal ? <div className="lv-app"><header className="lv-top"><div className="lv-top-in">
+      <a className="lv-brand" href={location.pathname}><img src={logo} width="30" height="30" alt="" />Loom<i>.</i></a>
+    </div></header><main className="lv-main"><div className="lv-head"><h1>个人空间</h1><GuideLauncher /></div><PersonalMemoryPanel /></main></div>
+    : status && !setup && !redirect && (workspace || boardView) ? <HasPersonalWorkspace.Provider value={status.phase === 'workspace'}>{children}</HasPersonalWorkspace.Provider> : <div className="lv-app"><header className="lv-top"><div className="lv-top-in"><strong className="lv-brand"><img src={logo} width="30" height="30" alt="" />Loom<i>.</i></strong></div></header>
     <main className="lv-main lv-setup"><h1>连接你的工作空间</h1>
       {status?.admissionRole && !(setup && status.admissionRole === 'administrator') ? <>
         {status.admissionRole === 'administrator' ? (!showGuide && <GroupSpaces onboarding />) : <Panel title="使用公司机器人 Friday">
@@ -81,10 +88,11 @@ export function EmployeeEntry({ children }: { children: ReactNode }) {
         </Panel>}
       </> : status ? <Wizard status={status} /> : error ? <Alert tone="error">{error} <button className="lv-link" onClick={() => { setError(''); setRetry(i => i+1); }}>重试</button></Alert> : <p role="status">正在确认飞书身份…</p>}
       {status?.sharedSpaceId && <button className="lv-link" onClick={() => enter(status.sharedSpaceId!, false)}>进入已加入的工作空间</button>}
+      {status && summaryEnabled() && <a className="lv-btn" href="/orchestrator/loom/#board">打开个人看板</a>}
       {memoryEnabled() && <a className="lv-btn" href="?personal=1">打开个人空间</a>}
-      {status && !showGuide && <GuideLauncher />}
+      {!showGuide && <GuideLauncher />}
     </main></div>}
-    {showGuide && <UsageGuide preview={guideOpen} hasWorkspace={!!workspace} canRegister={!setup && !mine && status?.admissionRole === 'administrator'} onClose={closeGuide} />}
+    {showGuide && <UsageGuide key={round.key} onStart={startPractice} onClose={closeGuide} />}
   </OpenGuide.Provider>;
 }
 

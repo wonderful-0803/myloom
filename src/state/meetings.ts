@@ -25,7 +25,7 @@ import type { SessionLease, StateStore, StateScope, StateTransaction } from './p
 import { StateConflict } from './ports.ts'
 import { control, requireAgent, settleHeld } from './controls.ts'
 
-export interface ExternalRecording extends Omit<MeetingRecording, 'transcript'> { transcriptBlob?: BlobRef }
+export interface ExternalRecording extends Omit<MeetingRecording, 'transcript'> { transcriptBlob?: BlobRef; automatic?: { actor: string; mode: 'observe' | 'auto' } }
 export interface RecordingOptions {
   store: StateStore; scope: StateScope; access: ProductAccess; wire: FeishuWire; blobs: BlobStore; assistant: DurableAssistant; scratch: string
   runtime(): AsyncTaskRuntime
@@ -35,7 +35,7 @@ const audioName = /\.(?:mp3|m4a|wav|ogg|opus|flac|aac|amr|wma|mp4|webm)$/i
 const consent = /^(?:需要|要|确认|确认生成|确认转写|生成纪要|整理纪要|转成会议纪要|可以|好的)[。！!]?$/
 const cancel = /^(?:不用|不需要|取消|取消转写|取消纪要|暂不处理|不处理)[。！!]?$/
 const recordKey = (id: string) => KV.meetings.record(id)
-/** Keeps the existing group-only, explicit confirmation workflow; a bare upload can never launch a Worker. */
+/** New group recordings use the workspace mode. Legacy recordings retain their original consent. */
 export class DurableMeetings {
   private readonly owner = randomUUID()
   constructor(private options: RecordingOptions) {}
@@ -44,7 +44,19 @@ export class DurableMeetings {
       && rule.delegation.chatIds.length === 1 && rule.delegation.chatIds[0] === config.group!.chatId) : []
   }
   private grant(rule: Rule, config: Awaited<ReturnType<ProductAccess['configuration']>>) { return key('recording-grant', JSON.stringify([rule, config.group, config.installation.appId, asrInfo()])) }
+  private automaticGrant(config: Awaited<ReturnType<ProductAccess['configuration']>>) {
+    return hash([config.group?.spaceId, config.group?.chatId, config.group?.since, config.installation.id, config.installation.since, config.installation.appId, config.installation.botId, asrInfo()])
+  }
   private async valid(tx: StateTransaction, record: ExternalRecording, execute = true) {
+    if (record.automatic) {
+      const config = await this.options.access.user(tx, record.automatic.actor, true)
+      await this.options.access.source(tx, record.automatic.actor, record.trigger)
+      const listening = config.registry.scope({ source: record.trigger.source, meta: record.trigger.meta })
+      if (!config.group || this.automaticGrant(config) !== record.grant || execute && (record.automatic.mode !== 'auto' || config.settings.eval.mode !== 'auto'))
+        throw new AccessDenied('Recording workspace authorization changed')
+      if (!listening.listened || !listening.observed) throw new AccessDenied('Recording workspace no longer observes the source')
+      return config
+    }
     const config = await this.options.access.user(tx, record.confirmedBy ?? record.trigger.actor.id), rule = this.rules(config).find(rule => rule.id === record.ruleId)
     await this.options.access.source(tx, record.trigger.actor.id, record.trigger)
     if (!config.group || !groupMaster(config.group, record.trigger.actor.id) || !rule || this.grant(rule, config) !== record.grant
@@ -59,14 +71,15 @@ export class DurableMeetings {
     const { store, scope, access, assistant } = this.options
     const consumed = await store.transaction(scope, async tx => {
       await tx.leases.assert(lease)
-      const config = await access.user(tx, trigger.actor.id)
+      const config = await access.configuration(tx)
       if (!config.group) return false
-      await access.source(tx, trigger.actor.id, trigger)
+      await access.source(tx, config.installation.operator, trigger)
       const eventId = `meeting-event/${trigger.id}`
       if (await tx.get('source-state', eventId)) return true
       const text = trigger.text.replaceAll(`@${config.installation.name}`, '').replace(/@_user_\d+/g, '').trim()
       const now = await tx.now(), timely = now - Date.parse(trigger.at) <= 600_000 && Date.parse(trigger.at) <= now + 30_000
       if (consent.test(text) || cancel.test(text)) {
+        if (!groupMaster(config.group, trigger.actor.id)) return false
         const records = (await tx.scan<ExternalRecording>('kv', { relation: 'meetings.record', recent: true, limit: 100 })).map(row => row.value)
         const responses = (await tx.scan<{ trigger: Trigger; providerReceipt?: string }>('source-state', { relation: 'meeting-prompts', limit: 100 })).map(row => row.value)
         const direct = records.filter(record => trigger.meta.parentId === record.trigger.meta.messageId || responses.some(response => response.trigger.id === record.trigger.id && response.providerReceipt === trigger.meta.parentId))
@@ -76,10 +89,10 @@ export class DurableMeetings {
         if (matches.length > 1) await assistant.queue(tx, trigger, '这个话题有多份录音，请回复对应录音的询问消息确认；本次未开始转写。', eventId)
         else {
           const record = matches[0]!
-          try { await this.valid(tx, record) } catch (error) {
+          try { await this.valid(tx, record, !record.automatic) } catch (error) {
             if (!(error instanceof AccessDenied)) throw error
             await this.save(tx, { ...record, status: 'cancelled', detail: '录音授权已撤销；本次未启动处理。' })
-            await assistant.queue(tx, trigger, '这份录音的授权已变化，请核对持续委托后重新发送并确认。', eventId)
+            await assistant.queue(tx, trigger, '这份录音的处理授权已变化，请核对当前工作空间的设置。', eventId)
             await tx.put('trigger', trigger.id, trigger, 0); await tx.put('disposition', trigger.id, { fanout: [], at: trigger.at }, 0)
             await tx.put('source-state', eventId, { at: trigger.at }, 0); return true
           }
@@ -95,22 +108,27 @@ export class DurableMeetings {
                 }
               }
               await assistant.queue(tx, trigger, '已取消这份录音的纪要处理。', eventId)
-            } else if (['checking', 'awaiting'].includes(record.status)) {
+            } else if (!record.automatic && ['checking', 'awaiting'].includes(record.status)) {
               if (!(this.options.asr?.ready() ?? asrReady())) await assistant.queue(tx, trigger, '录音转写服务尚未就绪，未下载录音。', eventId)
               else { await this.save(tx, { ...record, confirmedBy: trigger.actor.id, consentTrigger: trigger.id }); await tx.jobs.enqueue('meeting.start', record.id, {}) }
             }
           }
         }
       } else {
-        const candidate = ['audio', 'file'].includes(String(trigger.meta.messageType)) || /\bfile_[A-Za-z0-9_-]+\b/.test(text) || /\[(Audio|File):/i.test(text)
+        const candidate = trigger.meta.messageType === 'audio' || trigger.meta.messageType === 'file'
+          && (!trigger.addressed || audioName.test(text.replace(/[\]"}\s]+$/, '')))
         if (!candidate) return false
-        // Even without an active grant, don't ask the general worker to invent the content of a binary recording.
-        const rule = this.rules(config).find(rule => Date.parse(trigger.at) >= Date.parse(rule.delegation!.since))
-        if (rule && timely) {
+        const mode = config.settings.eval.mode
+        const source = config.registry.scope({ source: trigger.source, meta: trigger.meta })
+        if (source.listened && source.observed && mode !== 'off' && !config.settings.paused && timely) {
           const id = hash(['meeting-recording', trigger.id])
-          const record: ExternalRecording = { id, trigger: { ...trigger, meta: { ...trigger.meta, recordingId: id } }, ruleId: rule.id, grant: this.grant(rule, config),
+          const operator = config.installation.operator
+          const record: ExternalRecording = { id, trigger, ruleId: 'group-recording', grant: this.automaticGrant(config), automatic: { actor: operator, mode },
             at: new Date(now).toISOString(), updatedAt: new Date(now).toISOString(), expiresAt: new Date(now + 86400_000).toISOString(), status: 'checking' }
-          await this.save(tx, record); await tx.put('trigger', trigger.id, record.trigger, 0); await tx.put('disposition', trigger.id, { fanout: [], at: trigger.at }, 0)
+          // Only this verified transport path can give a recording the workspace operator's execution principal.
+          const origin: Trigger = { ...trigger, actor: { ...trigger.actor, id: operator }, addressed: 'mention',
+            threads: [{ source: 'feishu', id: `recording:${trigger.id}` }], meta: { ...trigger.meta, recordingId: id, groupAutomaticRecording: true, groupSignalSender: trigger.actor.id } }
+          await this.save(tx, record); await tx.put('trigger', trigger.id, origin, 0); await tx.put('disposition', trigger.id, { fanout: [], at: trigger.at }, 0)
           await tx.jobs.enqueue('meeting.discover', id, {})
         } else return false
       }
@@ -132,21 +150,36 @@ export class DurableMeetings {
   }
   async discover(job: JobContext): Promise<JobResult> {
     const { store, scope, assistant } = this.options
-    const record = await store.transaction(scope, async tx => { const row = await tx.get<ExternalRecording>('kv', recordKey(job.claim.key)); if (!row || row.value.status !== 'checking') return; await this.valid(tx, row.value, false); return row.value })
+    const record = await store.transaction(scope, async tx => {
+      const row = await tx.get<ExternalRecording>('kv', recordKey(job.claim.key))
+      if (row?.value.status !== 'checking') return
+      if (await this.stopIfDisabled(tx, row.value, false)) return
+      return row.value
+    })
     if (!record) return { state: 'done' }
     let file: ExternalRecording['file']
     try { file = await this.source(record, job.signal) }
-    catch { if (job.signal.aborted) throw new Error('Recording inspection interrupted'); await store.transaction(scope, async tx => this.save(tx, { ...record, status: 'failed', detail: '无法核验录音来源；未下载或转写。' })); return { state: 'done' } }
+    catch {
+      if (job.signal.aborted) throw new Error('Recording inspection interrupted')
+      await store.transaction(scope, async tx => {
+        const current = (await tx.get<ExternalRecording>('kv', recordKey(record.id)))?.value
+        if (current?.status === 'checking') await this.save(tx, { ...current, status: 'failed', detail: '无法核验录音来源；未下载或转写。' })
+      })
+      return { state: 'done' }
+    }
     await job.assertCurrent()
     await store.transaction(scope, async tx => {
-      const current = (await tx.get<ExternalRecording>('kv', recordKey(record.id)))!.value; await this.valid(tx, current, false)
-      if (current.status !== 'checking') return
+      const current = (await tx.get<ExternalRecording>('kv', recordKey(record.id)))!.value
+      if (current.status !== 'checking' || await this.stopIfDisabled(tx, current, false)) return
       if (!file) { await this.save(tx, { ...current, status: 'ignored' }); return }
       const config = await this.options.access.configuration(tx), rule = this.rules(config).find(rule => rule.id === record.ruleId)!
-      const active = rule.delegation!.mode === 'auto', updated = { ...current, file, status: active ? 'awaiting' as const : 'observed' as const }
+      const active = current.automatic ? current.automatic.mode === 'auto' && config.settings.eval.mode === 'auto' : rule.delegation!.mode === 'auto'
+      const ready = (this.options.asr?.ready() ?? asrReady()) && !!this.options.wire.download
+      const updated: ExternalRecording = { ...current, file, status: active ? 'awaiting' : 'observed' }
+      if (active && current.automatic && !ready) { await this.save(tx, { ...updated, status: 'failed', detail: '录音转写服务尚未就绪。' }); return }
       await this.save(tx, updated)
       if (!active || config.settings.paused || Date.parse(current.expiresAt) <= await tx.now()) return
-      if (current.confirmedBy) await tx.jobs.enqueue('meeting.start', record.id, {})
+      if (current.automatic || current.confirmedBy) await tx.jobs.enqueue('meeting.start', record.id, {})
       else {
         const key = `meeting-ask/${record.id}`
         await assistant.queue(tx, record.trigger, `收到录音「${file.name}」。需要把它转成会议纪要吗？\n请在本话题回复“需要”或“取消”，24 小时内有效。确认后${asrInfo().description}（${asrInfo().model}），文字交给当前模型整理；纪要及附件发回本线程，不读取其他群或文档。`, key, 'meeting-prompts')
@@ -154,20 +187,36 @@ export class DurableMeetings {
     })
     return { state: 'done' }
   }
+  private async stopIfDisabled(tx: StateTransaction, record: ExternalRecording, execute: boolean) {
+    try {
+      const config = await this.valid(tx, record, execute)
+      if (!record.automatic || !config.settings.paused && config.settings.eval.mode !== 'off') return false
+    } catch (error) {
+      if (!(error instanceof AccessDenied) || !record.automatic) throw error
+    }
+    await this.save(tx, { ...record, status: 'cancelled', detail: '工作空间处理设置或录音授权已变化，停止自动处理。' })
+    return true
+  }
   async start(job: JobContext): Promise<JobResult> {
-    const { store, scope, access } = this.options
+    const { store, scope } = this.options
     const record = await store.transaction(scope, async tx => {
       const row = await tx.get<ExternalRecording>('kv', recordKey(job.claim.key)); if (!row) return
-      const value = row.value; await this.valid(tx, value)
-      if (value.ticketId || value.status !== 'awaiting' || !value.confirmedBy || !value.file || Date.parse(value.expiresAt) <= await tx.now()) return
+      const value = row.value
+      if (value.ticketId || value.status !== 'awaiting' || !(value.automatic || value.confirmedBy) || !value.file || Date.parse(value.expiresAt) <= await tx.now()) return
+      if (await this.stopIfDisabled(tx, value, true)) return
       const recent = await tx.scan<ExternalRecording>('kv', { relation: 'meetings.record', recent: true, limit: 100 })
-      if (recent.filter(row => row.value.ticketId && Date.parse(row.value.at) > Date.now() - 86400_000).length >= 6) throw new StateConflict('Daily recording budget reached')
+      const cutoff = await tx.now() - 86400_000
+      if (recent.filter(row => row.value.ticketId && Date.parse(row.value.at) > cutoff).length >= 6) {
+        await this.save(tx, { ...value, status: 'failed', detail: '本群近 24 小时已达到 6 份录音处理上限。' })
+        return
+      }
       return value
     })
     if (!record) return { state: 'done' }
     await job.assertCurrent()
-    const decision = await this.options.runtime().app.decide({ id: `recording-start/${record.id}`, userId: record.trigger.actor.id }, record.trigger.id,
-      { kind: 'accept', title: `会议纪要 · ${record.file!.name}`, scope: '任务授权成员已在本录音原线程确认。先调用 orchestrator_transcribe_recording，再分页读取 ticket/<本任务ID>/recording-transcript，必须全部读完。仅依据录音整理讨论要点、明确决定、待办/负责人/截止时间和待确认项，引用 [S1 00:00] 时间。自动转写可能有误；未明确的身份与时间不得补造。提交完整纪要，Loom 发回原线程。', reason: '持续委托及原线程明确确认', rules: [record.ruleId] })
+    const reason = record.automatic ? '工作空间自动处理新录音' : '持续委托及原线程明确确认'
+    const decision = await this.options.runtime().app.decide({ id: `recording-start/${record.id}`, userId: record.automatic?.actor ?? record.trigger.actor.id }, record.trigger.id,
+      { kind: 'accept', title: `会议纪要 · ${record.file!.name}`, scope: reason + '。先调用 orchestrator_transcribe_recording，再分页读取 ticket/<本任务ID>/recording-transcript，必须全部读完。仅依据录音整理讨论重点、明确决定、待办和待确认项，引用 [S1 00:00] 时间。提交完整纪要，由 Loom 生成 Word 并发回原话题。', reason, ...(record.automatic ? {} : { rules:[record.ruleId] }) })
     if (!decision.ticketId) throw new StateConflict('Recording task was not accepted')
     return { state: 'done' }
   }
@@ -175,7 +224,7 @@ export class DurableMeetings {
     const trigger = (await tx.get<Trigger>('trigger', triggerId))?.value
     if (typeof trigger?.meta.recordingId !== 'string' || outcome.kind !== 'accept') return
     const record = (await tx.get<ExternalRecording>('kv', recordKey(trigger.meta.recordingId)))?.value
-    if (!record || record.status !== 'awaiting' || !record.confirmedBy || !record.consentTrigger || Date.parse(record.expiresAt) <= await tx.now()) throw new AccessDenied('Recording is not currently confirmed')
+    if (!record || record.status !== 'awaiting' || !(record.automatic || record.confirmedBy && record.consentTrigger) || Date.parse(record.expiresAt) <= await tx.now()) throw new AccessDenied('Recording has no active authorization')
     if ((await this.valid(tx, record)).settings.paused) throw new StateConflict('Runtime paused')
     const recent = await tx.scan<ExternalRecording>('kv', { relation: 'meetings.record', recent: true, limit: 100 })
     if (recent.filter(row => row.value.ticketId && Date.parse(row.value.at) > Date.now() - 86400_000).length >= 6) throw new StateConflict('Daily recording budget reached')
@@ -196,8 +245,8 @@ export class DurableMeetings {
     if (typeof trigger.meta.recordingId !== 'string') return undefined
     const record = (await tx.get<ExternalRecording>('kv', recordKey(trigger.meta.recordingId)))?.value
     if (!record || record.ticketId && record.ticketId !== id || record.status === 'cancelled') throw new AccessDenied('Recording task is unavailable')
-    await this.valid(tx, record)
-    if (!record.confirmedBy || !record.consentTrigger) throw new AccessDenied('Recording consent is missing')
+    await this.valid(tx, record, !record.automatic)
+    if (!record.automatic && (!record.confirmedBy || !record.consentTrigger)) throw new AccessDenied('Recording consent is missing')
     return record
   }
   async authorize(tx: StateTransaction, actor: string, ticket: Ticket) { await this.recordForTicket(tx, actor, ticket) }
@@ -210,8 +259,11 @@ export class DurableMeetings {
   async evidence(tx: StateTransaction, actor: string, ticketId: string) {
     const record = await this.forTicket(tx, actor, ticketId)
     if (!record) return
-    if (record.status !== 'ready' || !record.audioHash || !record.transcriptHash || !record.duration || !record.confirmedBy || !record.consentTrigger) throw new StateConflict('Recording evidence is incomplete')
-    return { sourceMessageId: String(record.trigger.meta.messageId), audioHash: record.audioHash, transcriptHash: record.transcriptHash, duration: record.duration, confirmedBy: record.confirmedBy, consentTrigger: record.consentTrigger }
+    if (record.status !== 'ready' || !record.audioHash || !record.transcriptHash || !record.duration) throw new StateConflict('Recording evidence is incomplete')
+    const proof = { sourceMessageId: String(record.trigger.meta.messageId), audioHash: record.audioHash, transcriptHash: record.transcriptHash, duration: record.duration }
+    if (record.automatic) return { ...proof, authorizedBy: record.automatic.actor, sourceSender: record.trigger.actor.id }
+    if (!record.confirmedBy || !record.consentTrigger) throw new StateConflict('Recording confirmation is missing')
+    return { ...proof, confirmedBy: record.confirmedBy, consentTrigger: record.consentTrigger }
   }
   async transcript(actor: string, ticketId: string, offset: number, limit: number, signal: AbortSignal) {
     const { store, scope, blobs } = this.options
@@ -234,11 +286,12 @@ export class DurableMeetings {
     const { store, scope, wire, scratch, blobs } = this.options
     if (!(this.options.asr?.ready() ?? asrReady()) || !wire.download) throw new StateConflict('录音转写连接尚未就绪。')
     let lease: SessionLease | undefined
-    const record = await store.transaction(scope, async tx => { const record = await this.forTicket(tx, actor, ticketId); await requireAgent(tx, ticketId, revision); if (!record?.file) throw new AccessDenied('No confirmed recording');
+    const record = await store.transaction(scope, async tx => { const record = await this.forTicket(tx, actor, ticketId); await requireAgent(tx, ticketId, revision); if (!record?.file) throw new AccessDenied('No authorized recording');
+      await this.valid(tx, record)
       lease = await tx.leases.acquire(`recording/${record.id}`, this.owner, 30_000); if (!lease) throw new StateConflict('Recording is already being transcribed'); return record })
     const running = new AbortController(), signal = AbortSignal.any([outer, running.signal]), opId = `recording:${record.id}`
     let folder: string | undefined, tail = Promise.resolve(), poll = Promise.resolve(), staged = false
-    const check = async () => { signal.throwIfAborted(); await store.transaction(scope, async tx => { await this.forTicket(tx, actor, ticketId); if ((await this.options.access.configuration(tx)).settings.paused) throw new StateConflict('Runtime paused'); await requireAgent(tx, ticketId, revision); await tx.leases.assert(lease!) }) }
+    const check = async () => { signal.throwIfAborted(); await store.transaction(scope, async tx => { const current = await this.forTicket(tx, actor, ticketId); if (!current || (await this.valid(tx, current)).settings.paused) throw new StateConflict('Recording is unavailable or runtime paused'); await requireAgent(tx, ticketId, revision); await tx.leases.assert(lease!) }) }
     const timer = setInterval(() => { poll = poll.then(async () => { await check(); const next = await store.transaction(scope, tx => tx.leases.renew(lease!, 30_000)); if (!next) throw new StateConflict('Recording ownership lost'); lease = next }).catch(() => running.abort()) }, 1000)
     try {
       if (record.status === 'ready') { await this.assertReady(actor, ticketId, signal).catch(error => { if (!(error instanceof StateConflict)) throw error }); return { resource: `ticket/${ticketId}/recording-transcript`, cached: true } }
@@ -277,7 +330,7 @@ export class DurableMeetings {
     for (const row of await tx.scan<ExternalRecording>('kv', { relation: 'meetings.record', recent: true, limit: 30 })) {
       let valid = true; try { await this.valid(tx, row.value, false) } catch (error) { if (!(error instanceof AccessDenied)) throw error; valid = false }
       const value = row.value
-      items.push({ id: value.id, title: value.file?.name ?? '录音文件', status: valid ? value.status : 'revoked', at: value.at, updatedAt: value.updatedAt, ticketId: value.ticketId, duration: value.duration, processedSeconds: value.processedSeconds, detail: value.detail, transcriptReady: valid && value.status === 'ready' })
+      items.push({ id: value.id, title: value.file?.name ?? '录音文件', status: valid ? value.status : 'revoked', at: value.at, updatedAt: value.updatedAt, ticketId: value.ticketId, duration: value.duration, processedSeconds: value.processedSeconds, detail: value.detail, automatic: !!value.automatic, transcriptReady: valid && value.status === 'ready' })
     }
     return { available: this.options.asr?.ready() ?? asrReady(), ...asrInfo(), items }
   }

@@ -15,29 +15,83 @@ afterEach(async () => { for (const close of closes.splice(0).reverse()) await cl
 // Result delivery may retry after the native stop receipt; its durable backoff can exceed three seconds.
 async function until(check: () => Promise<boolean>) { const end = performance.now() + 10000; while (performance.now() < end) { if (await check()) return; await new Promise(resolve => setTimeout(resolve, 20)) } throw new Error('Expected durable service state was not reached') }
 for (const dialect of ['sqlite', 'postgres'] as const) (dialect === 'postgres' && !testURL ? describe.skip : describe)(`company service: ${dialect}`, () => {
-  it('runs the SQL native provider through actual durable job guards and original-thread result delivery', async () => {
+  it('runs explicit work and a contextual member brief, but only records unmatched work signals', async () => {
     const f = await productFixture(dialect, true); closes.push(f.close)
+    const title = '制定上线核对清单'
+    const explicit = f.raw('sql-native', '请根据虚构材料 R1 制定上线核对清单')
+    const inferred = f.raw('other-intent', '周五前要制定一份上线核对清单', { mentions: [] })
+    const outside = f.raw('no-authority', explicit.content, { sender_id:'ou_outsider' })
+    const context = f.raw('demo-context', '绿米负责协议适配，最迟下周二交付体验包。', { sender_id:'ou_outsider', mentions: [] })
+    const update = f.raw('demo-update', '最新 Demo 进展：本次只验证家居指令能否稳定输出统一控制 JSON。体验包默认提供离线规则模式，不包含模型权重。预计周一给首版体验包、JSON 规范和对照结果。', {
+      sender_id:'ou_outsider', mentions: [], root_id: 'om_demo-context', parent_id: 'om_demo-context',
+    })
+    const brief = '1. 范围：验证家居指令能否稳定生成控制 JSON，体验包离线运行。\n2. 分工：绿米负责协议适配。\n3. 时间：预计周一给首版、规范和对照结果，最迟周二交体验包。'
+    const routerCalls: string[] = [], files: Buffer[] = [], replies: string[][] = []
     const host = await companyNativeFixture(f.store, f.scope, async (agent, invoke) => {
       const input = JSON.parse(agent.session.snapshotEvents().findLast((event: any) => event.type === 'user/message').data.content[0].text)
-      await invoke('orchestrator_read', { resource: `ticket/${input.ticket_id}` })
-      await invoke('orchestrator_report', { state: 'ready', summary: 'SQL managed synthetic report' })
+      if (input.candidate) {
+        const text = input.candidate.triggers[0].text
+        routerCalls.push(input.candidate.strength)
+        const isBrief = text === update.content
+        if (isBrief) expect(input.referenced_messages).toEqual([expect.objectContaining({ text: context.content })])
+        const discussionOnly = text === context.content
+        await invoke('orchestrator_eval_decide', { decision:discussionOnly ? 'ignore' : 'accept', title:isBrief ? 'Demo 进展精简汇报' : title, scope:'虚构测试',
+          rule_assessments: input.rules.map((rule: { id: string }) => ({rule_id:rule.id, matched:isBrief && rule.id === 'office-brief', reason:'Synthetic assessment'})),
+          ...(input.candidate.strength === 'inferred' ? { direction:{ implementation_requested:true, target_basis:'specified', requires_design_decision:false, evidence:text } } : {}),
+          intent_evidence:text, reason:'Clear work request', ...(text.includes('周五前') ? { delivery_time:'周五前' } : {}),
+          ...(isBrief ? { delivery_time:'预计周一', acknowledgement:'不应发送接单消息', worktree_name:'demo-brief' } : {}) })
+        return
+      }
+      const { ticket } = await invoke('orchestrator_read', { resource: `ticket/${input.ticket_id}` })
+      if (ticket.mandate.basis.rules?.includes('office-brief')) {
+        await expect(invoke('web_fetch', { url: 'https://example.org/' })).rejects.toThrow('denied')
+        const sources = await invoke('orchestrator_read', { resource: 'group-context' })
+        expect(sources.messages.map((message: { text: string }) => message.text)).toEqual([context.content])
+        await expect(invoke('orchestrator_report', { state: 'ready', summary: '先说明演示范围，然后说分工和时间。' })).rejects.toThrow('逐行编号')
+        await expect(invoke('orchestrator_report', { state: 'ready', summary: '1. 范围：' + '重复背景'.repeat(15) + '\n2. 时间：周一。' })).rejects.toThrow('最多 48 字')
+        const longBrief = ['范围', '分工', '时间'].map((label, index) => `${index + 1}. ${label}：${'重复背景'.repeat(9)}`).join('\n')
+        await expect(invoke('orchestrator_report', { state: 'ready', summary: longBrief })).rejects.toThrow('总共不超过 110 字')
+        await invoke('orchestrator_report', { state: 'ready', summary: brief })
+      } else await invoke('orchestrator_report', { state: 'ready', summary: 'R1 · 核对测试环境。' })
     }); closes.push(() => host.close())
-    const raw = f.raw('sql-native', '仅根据虚构 R1 总结工作'), files: Buffer[] = []
-    const wire: FeishuWire = { verify: async () => {}, lark: async args => args.includes('/open-apis/im/v1/messages') ? { items: [], has_more: false } as any : { message_id: 'om_sql_receipt' } as any,
+    const wire: FeishuWire = { verify: async () => {}, lark: async args => {
+      if (args.includes('/open-apis/im/v1/messages')) return { items: [], has_more: false } as any
+      if (args.includes('+messages-reply')) replies.push(args)
+      return { message_id: 'om_sql_receipt' } as any
+    },
       file: async (_target, _filename, bytes) => { files.push(Buffer.from(bytes)); return 'om_sql_file' },
-      async *events(signal, ready) { ready?.(); yield raw; if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true })) } }
+      async *events(signal, ready) { ready?.(); yield explicit; yield inferred; yield outside; yield inferred; yield context; yield update; yield update;
+        if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true })) } }
     const assets = join(f.folder, 'sql-assets'); await mkdir(assets); await writeFile(join(assets, 'index.html'), '<html><head></head><body>fixture</body></html>')
     const server = await CompanyServer.open({ store: f.store, scope: f.scope, installationId: 'installed', blobRoot: join(f.folder, 'objects'), scratch: join(f.folder, 'sql-compute'), assets,
       origin: 'http://127.0.0.1:3085', port: 0, cli: 'never-invoked', wire, development: true,
       login: { authorizeUrl: state => `https://login.example/?state=${state}`, exchange: async () => ({ openId: 'ou_owner', tenantKey: 'test-tenant', expiresIn: 3600 }) },
-      backend: async services => { const native = new NativeOfficeBackend({ ...services, context: host.context, nativeState: host.provider });
-        return { assess: async () => ({ kind: 'accept', title: 'Synthetic SQL summary', scope: 'R1 only', reason: 'fixture' }), work: (...args) => native.work(...args), stop: (...args) => native.stop(...args), close: () => native.close() } } })
-    closes.push(() => server.stop()); await server.start(); await until(async () => files.length === 1); await server.runtime.idle()
+      backend: async services => new NativeOfficeBackend({ ...services, context: host.context, nativeState: host.provider }) })
+    closes.push(() => server.stop()); await server.start()
+    await until(async () => files.length === 1 && replies.some(reply => reply.includes(brief)) && (await server.product.snapshot('ou_owner')).events.some(event => event.workSignal))
+    await server.runtime.idle()
     expect(host.failures).toEqual([]); expect(host.agents.size).toBe(0)
-    expect(files[0]!.toString()).toBe('SQL managed synthetic report')
-    const snapshot = await server.product.snapshot('ou_owner'); expect(snapshot.tasks[0]?.completed).toBe(true)
-    const record = await host.provider.stat(`worker-${snapshot.tasks[0]!.id}` as never); expect(record?.eventCount).toBeGreaterThan(0)
-  }, 15_000)
+    expect(files[0]!.toString()).toBe('R1 · 核对测试环境。')
+    expect(routerCalls.filter(strength => strength === 'explicit')).toEqual(['explicit'])
+    expect(replies.filter(reply => reply.includes('om_demo-update'))).toEqual([
+      ['im', '+messages-reply', '--message-id', 'om_demo-update', '--text', brief, '--reply-in-thread', '--idempotency-key', expect.any(String)],
+    ])
+    const snapshot = await server.product.snapshot('ou_owner')
+    expect(snapshot.tasks).toHaveLength(2)
+    const manual = snapshot.tasks.find(task => task.title === title)!
+    const briefTask = snapshot.tasks.find(task => task.title === 'Demo 进展精简汇报')!
+    expect(manual.completed && briefTask.completed).toBe(true)
+    const briefArtifact = await server.artifacts.read('ou_owner', briefTask.id)
+    expect(briefArtifact.manifest.file).toBeUndefined()
+    expect(briefArtifact.manifest.sources.map(source => source.triggerId)).toContain(feishuTrigger(context, 'ou_bot', 'cli_test')!.id)
+    await expect(server.product.snapshot('ou_outsider')).rejects.toThrow('not authorized')
+    expect(snapshot.events).toEqual(expect.arrayContaining([
+      expect.objectContaining({text:explicit.content, explicitRequest:true, decision:'accept', taskIds:[manual.id]}),
+      expect.objectContaining({text:inferred.content, workSignal:true, decision:'ignore', taskIds:[]}),
+      expect.objectContaining({actor:'ou_outsider', workSignal:true, taskIds:[]}),
+    ]))
+    const record = await host.provider.stat(`worker-${manual.id}` as never); expect(record?.eventCount).toBeGreaterThan(0)
+  }, 20_000)
   it.each([false, true])('runs source → native Session → report → file with unknown delivery=%s and reopens without resending', async uncertain => {
     const f = await productFixture(dialect, true); closes.push(f.close)
     const files: { target: unknown; bytes: Buffer }[] = [], texts: string[] = [], raw = f.raw('native', '仅用以下虚构记录整理工作总结：R1 完成整理。')

@@ -36,8 +36,9 @@ export interface Assessment {
 }
 /**
  * Validate an assessment against enabled rules and convert it into an engine `AssessmentOutcome`.
- * Acceptance requires a settled direction, at least one matched enabled rule, and `intent_evidence`, and accepts an
- * inferred candidate only under an automatic matched rule (global auto or a scoped standing delegation).
+ * Acceptance requires `intent_evidence`. Inferred work needs a settled direction and a matched automatic rule.
+ * Explicit routing can omit the proactive direction assessment.
+ * A clear group request without an enabled rule can still be shown as a work signal.
  * @throws when `rule_assessments` does not cover every enabled rule exactly once, or an accept omits `intent_evidence`.
  */
 export function assessmentOutcome(assessment: Assessment, settings: Pick<Settings, 'policy' | 'eval'>, strength: Strength, triggers: readonly Trigger[] = []): AssessmentOutcome {
@@ -52,10 +53,21 @@ export function assessmentOutcome(assessment: Assessment, settings: Pick<Setting
   const evidence = assessment.intent_evidence ? { intent_evidence: assessment.intent_evidence } : {}
   const audit = { matches, rule_assessments: judged, direction: assessment.direction, ...evidence }
   if (assessment.decision !== 'accept') return { kind: assessment.decision, reason: assessment.reason, audit }
-  if (!directionAllowed(assessment.direction)) return { kind: 'ignore', audit, reason: { code: 'directionUnsettled' } }
-  if (!matches.length) return { kind: 'ignore', audit, reason: { code: 'noRuleMatched' } }
-  if (!assessment.intent_evidence) throw new Error('Acceptance requires intent_evidence')
+  const direction = AdmissionDirectionSchema.safeParse(assessment.direction)
+  const unsettled = strength === 'explicit'
+    ? direction.success && (direction.data.target_basis === 'undetermined' || direction.data.requires_design_decision)
+    : !directionAllowed(assessment.direction)
+  if (unsettled)
+    return { kind: 'ignore', audit, reason: { code: 'directionUnsettled' } }
   const { title, scope, worktree_name: name } = assessment
+  if (strength === 'inferred' && !matches.length) {
+    const signal = !!assessment.intent_evidence && settings.eval.mode !== 'off' && triggers.length > 0
+      && triggers.every(trigger => trigger.human && trigger.source === 'feishu' && !trigger.addressed && trigger.meta.direct === false
+        && typeof trigger.meta.loomSpace === 'string' && !trigger.meta.historyImport)
+    return { kind: 'ignore', reason: { code: 'noRuleMatched' },
+      audit: signal ? { ...audit, workSignal: true, proposal: { title, scope, worktree_name: name } } : audit }
+  }
+  if (!assessment.intent_evidence) throw new Error('Acceptance requires intent_evidence')
   const automatic = matches.filter(match => {
     const rule = enabled.find(rule => rule.id === match.rule_id)!
     return rule.delegation ? rule.delegation.mode === 'auto' : settings.eval.mode === 'auto'
@@ -243,7 +255,7 @@ export function settingsPolicy(settings: Settings, sources: SourceScope): Policy
       // Check explicit admission cells before thread follow-ups so a thread's tickets never weaken an explicit request to a follow-up.
       if (admission === 'explicit') return { admissible: true, strength: 'explicit', basis }
       // Direct-message threads belong to one sender (no follow-up for others), and inferred follow-ups require an accept mode other than off (when off, the table decides).
-      if (!(trigger.addressed === 'direct' && !allowed) && (allowed || mode !== 'off') && participating(thread, tickets)) {
+      if (!trigger.meta.groupSignalSender && !(trigger.addressed === 'direct' && !allowed) && (allowed || mode !== 'off') && participating(thread, tickets)) {
         return { admissible: true, strength: allowed ? 'explicit' : 'inferred', basis: { ...recorded, via: 'followup' } }
       }
       const standing = allowed && scope.listened && scope.observed && settings.policy.rules.some(rule => rule.enabled && delegationMatches(rule, [trigger]))
@@ -263,6 +275,7 @@ export function settingsPolicy(settings: Settings, sources: SourceScope): Policy
       const { source } = basis
       const current = source && basis.scope ? sources.scope({ source, meta: basis.scope, actor: mandate.actor }) : undefined
       if (current && !current.listened) return false
+      if (basis.scope?.groupAutomaticRecording === true && (mode !== 'auto' || !current?.listened || !current.observed)) return false
       if (source === 'codex-daily') return mandate.strength === 'inferred' && mandate.actor.source === source && basis.rules?.length === 1
         && !!current?.listened && current.observed && settings.policy.rules.some(rule => rule.enabled && rule.id === basis.rules?.[0]
           && rule.delegation?.codex && rule.delegation.mode === 'auto' && rule.delegation.owner === mandate.actor.id

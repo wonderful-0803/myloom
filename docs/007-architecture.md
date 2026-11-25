@@ -483,11 +483,13 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/state/memory-workflow.ts` | Authorized Feishu inputs and artifact structure changes, native turn recall and private attribution |
 | `src/state/personal-installations.ts` | Tenant-verified employee bot ownership, one-time callback, group activation and runtime restore |
 | `src/state/personal-memory.ts` | Portal-identity-bound personal evidence, idle Dreaming, preference lifecycle and separate private model tasks |
+| `src/state/workspace-memory.ts` | Scoped critical group state captured at native compaction, idle reconciliation, evidence checks and task recall |
 | `src/state/workbench.ts` | Feishu Workbench UID onboarding, bot credential probe, default permission manifest and private secret reference registration |
 | `src/state/operator-login.ts` | Explicit SSH-only loopback pilot login with expiring one-use operator codes and current installation authorization |
 | `src/state/http.ts` | Authenticated company product routes, CSRF, safe assets and authorized downloads |
 | `src/state/product.ts` | Async Loom read models, actual progress, controls, versioned settings and group membership |
 | `src/state/feishu.ts` | Installation lease, finite event stream, authorized context and durable recovery cursors |
+| `src/state/group-history.ts` | Administrator-selected Feishu history ranges with durable pagination and context-only storage |
 | `src/state/feishu-cli.ts` | Strict bot identity, ready-marker/backpressure protocol, files and receipt transport |
 | `src/state/native.ts` | Real native DSH Session adapter with awaited input facts, tool guards, log-based model restoration, terminal pre-step drain and proved orderly-stop retry |
 | `src/state/results.ts` | Fixed-version original-thread attachments, ordered receipts and unknown-outcome protection |
@@ -501,6 +503,11 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/state/signals.ts` | Feishu and Runner signal normalization, bounded coalescing keys, immutable audit traces and signal deduplication |
 | `src/state/context-opportunity.ts` | Offline StateStore adapter for contextual opportunity decisions, observe/auto disposition and durable replay deduplication; it does not start a source or Worker |
 | `src/state/meetings.ts` | Existing recording consent/ASR workflow on awaited external state and immutable transcript references |
+| `src/state/deadlines.ts` | Durable Feishu deadline clarification, exact-time confirmation and original-topic task dispatch |
+| `src/state/group-summaries.ts` | Private summary schedules, source-backed project attribution, editable progress and durable run status |
+| `src/state/summary-materials.ts` | Scoped Feishu attachment and cloud document reads for scheduled summaries |
+| `src/state/report-import.ts` | Validates local report formats and Feishu document references before private board import |
+| `src/meeting-minutes.ts` | Validates and renders the standard Word deliverable for meeting recordings |
 | `src/state/recovery.ts` | Evidence-based operator reconciliation without automatic resend or resume |
 | `src/dsh-state.ts` | Opt-in PostgreSQL native provider entry; company adoption explicitly selects the same authority |
 | `src/dsh-state/provider.ts` | Native SessionPersistence create/open/stat/list/flush, live routing and handle lifecycle |
@@ -532,12 +539,15 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/dsh-state/company.spec.ts` | Company/provider shared epochs, prepublication guards, owned lifecycle drain, takeover, orderly retry versus pause/unknown/claim loss, and fixed-input continuation |
 | `tests/dsh-state/metadata.spec.ts` | SQL domain ownership, stale-cache write refusal, JSON roundtrip, version/layout compatibility and teardown drain |
 | `tests/dsh-state/archive.spec.ts` | Native immutable archive import, forks/workspaces, scope/environment refusal and interrupted migration barriers |
-| `tests/state-contract/groups.spec.ts` | SQLite/PostgreSQL group isolation, membership/SSO, retries, lease/overflow, source enable boundaries and host capacity |
+| `tests/state-contract/groups.spec.ts` | SQLite/PostgreSQL group isolation, original-topic deadline clarification, private summaries and restart, membership/SSO and shared capacity |
 | `loom/src/client/live/GroupSpaces.test.tsx`, `api.test.ts` | Explicit group registration and in-flight request scope binding |
 | `tests/state-contract/product.spec.ts` | Blob/Word integrity, authorization, human edits, browser login, CSRF and live product HTTP |
 | `tests/state-contract/live-context.spec.ts` | Group research decisions, context authority and replay protection |
 | `tests/state-contract/employee-installations.spec.ts` | Isolated employee onboarding, callback replay, real HTTP ACL and runtime restore in SQLite and PostgreSQL |
 | `tests/state-contract/personal-memory.spec.ts` | Idle preemption, cross-session recall, correction and replay, private Word downloads, and authenticated account isolation |
+| `tests/state-contract/workspace-memory.spec.ts` | Durable compaction receipts, evidence validation, scope boundaries and recall above five results |
+| `tests/state-contract/group-history.spec.ts` | Isolated history import, cursor recovery, source authorization, passive replay and memory evidence |
+| `tests/state-contract/report-import.spec.ts` | Local and authorized Feishu report imports, browser-bound grants, source evidence, deduplication and owner isolation |
 | `tests/state-contract/workbench.spec.ts` | Feishu UID-only onboarding, bot identity probe, private secret storage, permission manifest state and business ACL separation |
 | `tests/state-contract/migration.spec.ts` | Frozen legacy import, retained human/binary versions, unknown sends and interrupted staging recovery |
 | `tests/state-contract/backup.spec.ts` | Portable cross-adapter rollback, revisions, tombstones, blobs, held jobs and stopped-source checks |

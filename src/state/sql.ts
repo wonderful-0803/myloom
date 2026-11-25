@@ -293,10 +293,13 @@ export class SqlTransaction implements StateTransaction {
     cancel: async (kind: string, id: string): Promise<void> => { key(kind); key(id); await this.query('DELETE FROM loom_state_jobs WHERE tenant=$1 AND space=$2 AND kind=$3 AND key=$4', [...this.prefix, kind, id]) },
     list: async <T>(count?: number): Promise<Job<T>[]> => (await this.query('SELECT * FROM loom_state_jobs WHERE tenant=$1 AND space=$2 ORDER BY sequence LIMIT $3', [...this.prefix, limit(count)])).rows.map(row => this.job<T>(row)),
     hasClaims: async (): Promise<boolean> => number((await this.query('SELECT count(*) AS n FROM loom_state_claims WHERE tenant=$1 AND space=$2 AND expires>$3', [...this.prefix, await this.now()])).rows[0]!.n) > 0,
-    hasForeground: async (backgroundKind: string): Promise<boolean> => {
-      key(backgroundKind)
-      return !!(await this.query('SELECT 1 FROM loom_state_jobs WHERE tenant=$1 AND space=$2 AND kind<>$3 AND held IS NULL AND (due<=$4 OR claim_until>$4) LIMIT 1',
-        [...this.prefix, backgroundKind, await this.now()])).rows.length
+    hasForeground: async (backgroundKinds: string | readonly string[]): Promise<boolean> => {
+      const kinds = typeof backgroundKinds === 'string' ? [backgroundKinds] : backgroundKinds
+      if (!kinds.length) throw new Error('A background job kind is required')
+      for (const kind of kinds) key(kind)
+      const excluded = kinds.map((_, i) => '$' + (i + 4)).join(',')
+      return !!(await this.query(`SELECT 1 FROM loom_state_jobs WHERE tenant=$1 AND space=$2 AND kind NOT IN (${excluded}) AND held IS NULL AND (due<=$3 OR claim_until>$3) LIMIT 1`,
+        [...this.prefix, await this.now(), ...kinds])).rows.length
     },
     restore: async (job: Job): Promise<void> => {
       key(job.kind); key(job.key)

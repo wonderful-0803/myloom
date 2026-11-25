@@ -1,0 +1,153 @@
+.lv-workspace-context {
+  display: grid;
+  grid-template-columns: 40px minmax(0, 244px) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 8px 12px;
+  padding: 12px 16px;
+  background: var(--lv-card);
+  border: 1px solid var(--lv-line);
+  border-radius: 10px;
+}
+.lv-workspace-glyph {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 8px;
+  background: var(--lv-wash);
+  color: var(--lv-accent-text);
+}
+.lv-workspace-scope {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+}
+.lv-workspace-scope > span { font-size: 12px; color: var(--lv-muted); }
+.lv-workspace-scope > strong { font-size: 16px; overflow-wrap: anywhere; }
+.lv-workspace-scope select.lv-input {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  min-height: 44px;
+  padding: 4px 24px 4px 6px;
+  margin: -4px 0 -4px -6px;
+  font-weight: 700;
+  background: transparent;
+  cursor: pointer;
+  text-overflow: ellipsis;
+}
+.lv-workspace-scope select.lv-input:hover:not(:disabled) { background: var(--lv-raise); }
+.lv-workspace-listener { grid-column: 3; justify-self: start; }
+.lv-workspace-listener .is-done { color: color-mix(in srgb, var(--lv-ok) 84%, var(--lv-fg)); }
+.lv-workspace-context .lv-workspace-manage { grid-column: 4; grid-row: 1; justify-self: end; min-height: 44px; }
+.lv-group-spaces > [role="status"] { margin-top: 8px; }
+
+.lv-workspace-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+.lv-workspace-grid .lv-panel { padding: 16px 18px; gap: 8px; }
+.lv-workspace-grid .lv-panel-head { align-items: center; }
+.lv-workspace-grid .lv-panel-head .lv-link,
+.lv-workspace-grid .lv-workspace-tool .lv-link,
+.lv-workspace-grid .lv-workspace-show-tasks { min-height: 44px; }
+.lv-workspace-grid .lv-empty { padding: 27px 8px; }
+.lv-workspace-task-filters {
+  display: flex;
+  align-items: stretch;
+  flex-wrap: wrap;
+  gap: 16px;
+  border-bottom: 1px solid var(--lv-line);
+}
+.lv-workspace-task-filters button {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  color: var(--lv-muted);
+  font-weight: 650;
+  cursor: pointer;
+}
+.lv-workspace-task-filters button:hover { color: var(--lv-fg); }
+.lv-workspace-task-filters button[aria-pressed="true"] {
+  color: var(--lv-accent-text);
+  box-shadow: inset 0 -2px var(--lv-accent);
+}
+.lv-workspace-task-filters button[aria-pressed="true"] .lv-count {
+  color: var(--lv-accent-text);
+  background: var(--lv-wash);
+}
+.lv-workspace-tasks .lv-list { margin: 0 -4px; }
+.lv-workspace-tasks .lv-task-row { min-height: 64px; }
+.lv-workspace-tasks .lv-task-row > .is-attn { background: color-mix(in srgb, var(--lv-accent) 92%, black); }
+.lv-workspace-tasks .lv-row-main > :is(strong, span) {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.lv-workspace-show-tasks { justify-self: start; align-self: flex-start; }
+.lv-workspace-team { container: workspace-team / inline-size; }
+.lv-workspace-team .lv-worker-tip { max-width: min(208px, 85cqw); }
+@container workspace-team (width < 468px) {
+  .lv-workspace-team .lv-worker-team { grid-template-columns: repeat(3, minmax(0, 1fr)); row-gap: 8px; }
+  .lv-workspace-team li:nth-child(3n + 1) .lv-worker-tip { left: 0; transform: none; }
+  .lv-workspace-team li:nth-child(3n) .lv-worker-tip { left: auto; right: 0; transform: none; }
+}
+.lv-workspace-team .lv-worker-jobs { margin-top: 0; }
+.lv-workspace-team .lv-worker-jobs > summary {
+  min-height: 44px;
+  padding-block: 10px;
+  color: var(--lv-accent-text);
+  cursor: pointer;
+}
+.lv-workspace-messages .lv-event { padding: 10px 0; }
+.lv-workspace-messages .lv-event header { align-items: flex-start; }
+.lv-workspace-tasks .lv-task-row time,
+.lv-workspace-messages .lv-event header time { color: var(--lv-muted); }
+.lv-workspace-messages .lv-event header time { flex: none; padding-top: 3px; }
+.lv-workspace-messages .lv-event-byline .lv-pill { white-space: normal; }
+.lv-workspace-messages .lv-event-byline .lv-pill::before { flex: none; }
+.lv-workspace-messages .lv-event p {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.lv-workspace-messages .lv-chip-link { text-align: start; min-height: 44px; align-items: center; overflow-wrap: anywhere; }
+.lv-workspace-messages footer { padding-top: 8px; border-top: 1px solid var(--lv-line); }
+.lv-workspace-messages footer > button { min-height: 44px; }
+.lv-workspace-tool {
+  display: flex;
+  gap: 6px 12px;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  padding: 8px 4px;
+  border-top: 1px solid var(--lv-line);
+}
+.lv-workspace-tool h2 { font-size: 14px; font-weight: 700; }
+.lv-group-manager { display: grid; gap: 18px; }
+.lv-group-manager .lv-registered summary,
+.lv-group-manager-sheet .lv-icon-btn { min-height: 44px; }
+.lv-group-manager-sheet .lv-icon-btn { min-width: 44px; }
+
+@media (max-width: 880px) {
+  .lv-workspace-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 580px) {
+  .lv-workspace-context { grid-template-columns: 40px minmax(0, 1fr) auto; padding: 12px; }
+  .lv-workspace-scope { grid-column: 2 / -1; }
+  .lv-workspace-scope select.lv-input { margin-inline-start: 0; }
+  .lv-workspace-listener { grid-column: 1 / 3; grid-row: 2; }
+  .lv-workspace-context .lv-workspace-manage { grid-column: 3; grid-row: 2; }
+  .lv-workspace-grid .lv-panel { padding-inline: 12px; }
+  .lv-workspace-tasks .lv-task-row > .lv-pill { max-width: 8em; white-space: normal; }
+}

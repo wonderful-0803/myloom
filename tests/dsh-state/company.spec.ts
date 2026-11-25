@@ -39,8 +39,9 @@ async function task(dialect: 'sqlite' | 'postgres') {
 for (const dialect of ['sqlite', 'postgres'] as const) (dialect === 'postgres' && !testURL ? describe.skip : describe)(`company/provider unified lease: ${dialect}`, () => {
   it('uses the same managed lease protocol for Router assessment and drains its native writer', async () => {
     const f = await task(dialect)
+    const rules = (await f.store.transaction(f.scope, tx => f.access.configuration(tx))).settings.policy.rules
     const host = await f.host(async (_agent, invoke) => {
-      await invoke('orchestrator_eval_decide', { decision: 'ignore', title: 'Synthetic router check', scope: '', rule_assessments: f.settings.policy.rules.filter(rule => rule.enabled).map(rule => ({ rule_id: rule.id, matched: false, reason: 'Synthetic ignore' })),
+      await invoke('orchestrator_eval_decide', { decision: 'ignore', title: 'Synthetic router check', scope: '', rule_assessments: rules.filter(rule => rule.enabled).map(rule => ({ rule_id: rule.id, matched: false, reason: 'Synthetic ignore' })),
         direction: { implementation_requested: false, target_basis: 'undetermined', requires_design_decision: true, evidence: 'Synthetic contract only' }, reason: 'Synthetic ignore' })
     })
     expect(f.candidate).toBeDefined()

@@ -3,7 +3,7 @@ export interface StateScope { tenantId: string; spaceId: string }
 export const families = ['installation', 'source-event', 'trigger', 'disposition', 'thread', 'ticket', 'decision',
   'settings', 'delegation', 'kv', 'command', 'control', 'grant', 'execution', 'outbox', 'artifact', 'audit',
   'blob', 'artifact-head', 'artifact-version', 'auth-session', 'source-state', 'migration', 'legacy', 'progress',
-  'native-session', 'native-event', 'native-unit', 'native-record', 'personal-memory'] as const
+  'native-session', 'native-event', 'native-unit', 'native-record', 'personal-memory', 'workspace-memory'] as const
 export type Family = typeof families[number]
 export interface StateRecord<T> { id: string; revision: number; value: T; at?: string; index?: RecordIndex; deleted?: boolean }
 export interface RecordIndex { relation?: string; active?: boolean; at?: string }
@@ -42,7 +42,7 @@ export interface StateTransaction {
     list<T>(limit?: number): Promise<Job<T>[]>
     hasClaims(): Promise<boolean>
     /** Ready or in-flight work other than the specified background job kind. */
-    hasForeground(backgroundKind: string): Promise<boolean>
+    hasForeground(backgroundKinds: string | readonly string[]): Promise<boolean>
     /** Offline create-only restore, retaining request sequence and holding all work for reconciliation. */
     restore(job: Job): Promise<void>
   }

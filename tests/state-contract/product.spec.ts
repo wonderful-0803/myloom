@@ -47,6 +47,31 @@ for (const kind of ['sqlite', 'postgres'] as const) (kind === 'postgres' && !url
     const publish = (overrides: Partial<ArtifactPublish> = {}) => artifacts.publish(identity(), { subject, body: 'Fictional R1 report', expectedVersion: 0, author: 'agent', writer, ...overrides })
     return { folder, scope, store, open, blobs, access, artifacts, runtime, product, identity, subject, writer, trigger, publish }
   }
+  it('deletes only the authorized delegation, pauses its inferred work and rejects stale and replayed creates', async () => {
+    const f = await fixture(), actor = 'ou_owner'
+    const draft = { title: 'Fictional status', chatIds: ['oc_test'], keywords: ['R1'], enabled: true, mode: 'auto', requestId: randomUUID(), revision: 1 }
+    const created = await f.product.delegation(actor, undefined, draft)
+    const trigger = feishuTrigger({ message_id: 'om_delete', chat_id: 'oc_test', chat_type: 'group', sender_id: actor, sender_type: 'user',
+      content: 'R1 completed', create_time: String(Date.now() + 1000) }, 'ou_bot', 'cli_test')!
+    await f.runtime.app.receive(f.identity(), 'installed', 'om_delete', trigger)
+    const task = await f.runtime.app.decide(f.identity(), trigger.id, { kind: 'accept', title: 'Fictional status', scope: 'R1',
+      reason: 'fixture', rules: [created.id] })
+    expect(task.mandate?.strength).toBe('inferred')
+    await f.publish()
+    const remove = (who: string, revision: number, id = created.id) =>
+      f.product.handle(who, 'DELETE', ['delegations', id], {}, { revision }, randomUUID())
+    await expect(remove('ou_other', 2)).rejects.toBeInstanceOf(AccessDenied)
+    await expect(remove(actor, 1)).rejects.toBeInstanceOf(StateConflict)
+    await expect(remove(actor, 2, 'office-summary')).rejects.toBeInstanceOf(AccessDenied)
+    const [first, replay] = await Promise.all([remove(actor, 2), remove(actor, 2)])
+    expect(first).toMatchObject({ id: created.id, revision: 3 }); expect(replay).toEqual(first)
+    const reopened = new StateProduct({ ...f.product.options, store: await f.open() })
+    const snapshot = await reopened.snapshot(actor)
+    expect(snapshot.delegations).toEqual([])
+    expect(snapshot.tasks).toContainEqual(expect.objectContaining({ id: task.ticketId, control: { mode: 'pausing', revision: 1, pending: 0 } }))
+    expect((await reopened.artifact(actor, f.subject)).body).toBe('Fictional R1 report')
+    await expect(reopened.delegation(actor, undefined, { ...draft, revision: 3 })).rejects.toThrow('已删除')
+  })
   it('routes authorized tickets to stable session plugins and projects real lease status', async () => {
     const f = await fixture(false), product = new StateProduct({ ...f.product.options, workerTeam: true })
     const ticket = (await f.store.transaction(f.scope, tx => tx.get<Ticket>('ticket', f.subject)))!.value
@@ -55,8 +80,10 @@ for (const kind of ['sqlite', 'postgres'] as const) (kind === 'postgres' && !url
       .toEqual(['writing', 'meeting', 'meeting', 'research', 'data', 'general'])
     expect(roleFor('调研会议纪要工具')).toBe('research')
     expect(roleFor('调研会议纪要工具', true)).toBe('meeting')
+    expect(roleFor('生成群聊项目周报')).toBe('summary')
+    expect(roleFor('把讨论整理成日报')).toBe('summary')
     const original = await product.snapshot('ou_owner')
-    expect(original.workerTeam).toHaveLength(5)
+    expect(original.workerTeam?.map(worker => worker.id)).toEqual(['writing', 'meeting', 'research', 'data', 'summary', 'general'])
     expect(original.tasks[0]).toMatchObject({ specialist: { assigned: false }, executionState: 'queued' })
     const lease = await f.store.transaction(f.scope, async tx => {
       const first = specialistFor(ticket, false)

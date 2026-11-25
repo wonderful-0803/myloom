@@ -91,8 +91,11 @@ it('accepts another saved master’s exact-thread consent, reads the full transc
  let offset:number|null=0, text=''
  while(offset!==null){const page=await h.runTool(sessionId,'orchestrator_read',{resource:result.resource,offset,limit:80});text+=page.text;offset=page.next_offset as number|null}
  expect(text).toContain('小王负责测试')
- await h.runTool(sessionId,'orchestrator_report',{state:'ready',summary:'决定：本周完成原型验证。[S1 00:00]\n待办：小王周五交付测试。[S1 00:05]'});await h.runtime.idle()
- expect(h.runtime.artifacts.get(ticket.id,MEMBER)).toMatchObject({recording:{sourceMessageId:'om_rec1',confirmedBy:BOB,audioHash:expect.stringMatching(/^[a-f0-9]{64}$/),transcriptHash:expect.any(String)}})
+ await expect(h.runTool(sessionId,'orchestrator_report',{state:'ready',summary:'决定：本周完成原型验证。[S1 00:00]'})).rejects.toThrow('二级标题')
+ const minutes = ['## 讨论重点', '讨论原型验证。[S1 00:00]', '## 明确决定', '本周完成原型验证。[S1 00:00]', '## 待办、负责人、截止时间',
+   '| 事项 | 录音依据 |\n| --- | --- |\n| 小王周五交付测试。 | [S1 00:05] |', '## 待确认项', '未提及。'].join('\n\n')
+ await h.runTool(sessionId,'orchestrator_report',{state:'ready',summary:minutes});await h.runtime.idle()
+ expect(h.runtime.artifacts.get(ticket.id,MEMBER)).toMatchObject({filename:'会议纪要-会议录音.docx',file:{format:'docx'},recording:{sourceMessageId:'om_rec1',confirmedBy:BOB,audioHash:expect.stringMatching(/^[a-f0-9]{64}$/),transcriptHash:expect.any(String)}})
  expect(h.runtime.resultDelivery.list(MEMBER,ticket.id)).toHaveLength(1)
 })
 it('ignores non-master confirmation, cross-thread confirmation, and cancellation starts no task',async()=>{

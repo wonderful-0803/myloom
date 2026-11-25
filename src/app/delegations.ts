@@ -51,6 +51,7 @@ export class Delegations {
   async create(owner: string, body: unknown) {
     const input = DelegationInput.extend({ revision: z.number().int().nonnegative(), requestId: z.uuid() }).strict().parse(body)
     const id = `loom-delegate-${key('standing', input.requestId).slice(0, 20)}`
+    if (this.host.store.get(KV.delegations.removed(id))) throw new DelegationError(409, '该委托已删除，请重新打开新建表单。')
     const initialHash = key(JSON.stringify({ title: input.title, description: input.description ?? '', chatIds: input.chatIds, keywords: input.keywords, mode: input.mode, enabled: input.enabled, ...(input.codex ? { codex: input.codex } : {}), ...(input.meeting ? { meeting: input.meeting } : {}) }))
     const existing = this.host.store.settings().policy.rules.find(rule => rule.id === id)
     if (existing) {
@@ -87,6 +88,26 @@ export class Delegations {
       })()
     if (rule.enabled) this.scopes(rule.delegation, owner)
     return this.save(RuleSchema.parse(rule), input.revision, toggle ? rule.enabled ? 'enabled' : 'paused' : 'updated')
+  }
+  async remove(owner: string, id: string, body: unknown) {
+    const { revision } = z.object({ revision: z.number().int().nonnegative() }).strict().parse(body)
+    const { store, settings } = this.host, current = store.settings()
+    const groupSpace = groupWorkspace(current)?.spaceId, marker = KV.delegations.removed(id)
+    const removed = store.get(marker)
+    const rule = current.policy.rules.find(rule => rule.id === id)
+    const authority = removed ?? rule?.delegation
+    if (authority?.owner !== owner || authority.groupSpace !== groupSpace)
+      throw new DelegationError(404, '未找到属于当前工作空间的委托。')
+    if (removed) {
+      if (revision !== removed.revision - 1) throw new DelegationError(409, '委托已删除，请刷新列表。')
+      return { id, revision: removed.revision, message: '委托已删除。' }
+    }
+    if (revision !== store.blockRevision('policy')) throw new DelegationError(409, '委托列表已更新，请关闭弹窗后重新确认。')
+    const policy = { ...current.policy, rules: current.policy.rules.filter(rule => rule.id !== id) }
+    const result = await settings.save('policy', policy, revision, 'panel', () => {
+      store.set(marker, { owner, groupSpace, revision: store.blockRevision('policy') })
+    })
+    return { id, revision: result.revision, message: '委托已删除。' }
   }
   private scopes(input: { chatIds: string[]; keywords: string[]; codex?: z.infer<typeof CodexDailySchema>; meeting?: z.infer<typeof MeetingDelegationSchema> }, owner: string): void {
     if (input.meeting && (!groupWorkspace(this.host.store.settings()) || input.codex || input.keywords.length)) throw new DelegationError(400, '录音纪要委托限当前共享群，使用录音类型匹配，不使用关键词或个人来源。')

@@ -7,6 +7,10 @@ function crc32(bytes: Uint8Array): number {
   return (crc ^ 0xffffffff) >>> 0
 }
 export function validateDocx(bytes: Buffer): void {
+  documentXml(bytes)
+}
+
+function documentXml(bytes: Buffer) {
   if (bytes.length < 22 || bytes.length > 2_000_000) throw new Error('Invalid Word file size')
   let end = bytes.length - 22
   while (end >= Math.max(0, bytes.length - 65557) && bytes.readUInt32LE(end) !== 0x06054b50) end--
@@ -34,4 +38,21 @@ export function validateDocx(bytes: Buffer): void {
   }
   if (cursor !== end || !xml.get('[Content_Types].xml')?.includes('wordprocessingml.document.main+xml')
     || !xml.get('_rels/.rels')?.includes('officeDocument') || !/<w:document\b/.test(xml.get('word/document.xml') ?? '')) throw new Error('ZIP is not a Word document')
+  return xml.get('word/document.xml')!
+}
+
+/** Extract body text without opening external links, images or relationships. */
+export function readDocxText(bytes: Buffer) {
+  const xml = documentXml(bytes)
+  if (/<!DOCTYPE|<!ENTITY/i.test(xml)) throw new Error('Invalid Word document XML')
+  const entities: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }
+  return [...xml.matchAll(/<w:p(?:\s[^>]*)?>[\s\S]*?<\/w:p>|<\/w:tr>/g)].map(([paragraph]) =>
+    [...paragraph.matchAll(/<w:t(?:\s[^>]*)?>([^<]*)<\/w:t>|<w:(?:tab|br)\b[^>]*\/>/g)].map(([tag, value]) => {
+      if (value === undefined) return tag.startsWith('<w:tab') ? '\t' : '\n'
+      return value.replace(/&(#x[\da-f]+|#\d+|amp|lt|gt|quot|apos);/gi, (_, entity: string) => {
+        if (!entity.startsWith('#')) return entities[entity] ?? ''
+        const code = entity.startsWith('#x') ? parseInt(entity.slice(2), 16) : Number(entity.slice(1))
+        return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : ''
+      })
+    }).join('')).join('\n')
 }

@@ -6,6 +6,8 @@ import { expect, it } from 'vitest'
 import { CompanyGroups, PersonalInstallations, ProductAccess, ProductSessions, WorkbenchBotService, groupSettings, initializeCompany, productHttp,
   type PersonalOptions, type PortalIdentity, type CompanyServer, type FeishuWire } from '../../src/state/index.ts'
 import { productFixture, testURL } from './fixtures/product.ts'
+import { hash } from '../../src/state/hash.ts'
+import { KV } from '../../src/kv.ts'
 
 for (const dialect of ['sqlite', 'postgres'] as const) it.skipIf(dialect === 'postgres' && !testURL)(dialect + ' isolates employee OAuth, groups and HTTP sessions across retry and restart', async () => {
   const f = await productFixture(dialect, true), secrets = new Map<string,string>(), started: string[] = []
@@ -44,10 +46,23 @@ for (const dialect of ['sqlite', 'postgres'] as const) it.skipIf(dialect === 'po
   const begin = async (who: PortalIdentity, appId: string) => new URL((await service.begin(who,{appId,appSecret:secretValue})).location).searchParams.get('state')!
   const server = createServer()
   try {
+    const legacyKey = hash([deps.portalAppId,alice.tenantKey,alice.actor])
+    const previousKey = hash([deps.portalAppId,alice.tenantKey,alice.actor,'2'])
+    const previousReceipt = KV.workbench.guideSeen(previousKey)
+    await f.store.transaction(f.scope,async tx => {
+      await tx.put('kv',KV.workbench.legacyGuideSeen('employee/'+hash([alice.tenantKey,alice.actor])),{seen:true},0)
+      await tx.put('kv',previousReceipt,{seen:true},0)
+    })
     expect(await service.status(alice)).toMatchObject({phase:'bot',guideSeen:false})
-    await service.dismissGuide(alice); await service.dismissGuide(alice)
+    const round = await service.guideStatus(alice)
+    expect(round.guideKey).not.toBe(legacyKey)
+    await expect(service.dismissGuide(alice,legacyKey)).rejects.toThrow('使用指南已更新')
+    await expect(service.dismissGuide(alice,previousKey)).rejects.toThrow('使用指南已更新')
+    await expect(service.dismissGuide(bob,round.guideKey)).rejects.toThrow('使用指南已更新')
+    await Promise.all([service.dismissGuide(alice,round.guideKey),service.dismissGuide(alice,round.guideKey)])
     expect(await new PersonalInstallations(deps).status(alice)).toMatchObject({guideSeen:true})
     expect(await service.status(bob)).toMatchObject({guideSeen:false})
+    expect(await f.store.transaction(f.scope,tx => tx.get('kv',previousReceipt))).toMatchObject({ value:{seen:true} })
     await expect(begin(alice,'cli_test')).rejects.toThrow()
     let state = await begin(alice,'cli_A')
     await expect(service.confirm(bob,state,'bob')).rejects.toThrow()
@@ -89,7 +104,16 @@ for (const dialect of ['sqlite', 'postgres'] as const) it.skipIf(dialect === 'po
     expect((await read('/orchestrator/api/loom?installation=mine&workspace=' + b.spaceId)).status).toBe(403)
     expect((await read('/orchestrator/api/loom')).status).toBe(403)
     expect((await read('/orchestrator/api/loom/workbench/personal/activate',{method:'POST'})).status).toBe(403)
+    const guide = '/orchestrator/api/loom/workbench/personal/guide'
+    expect(await (await read(guide)).json()).toEqual({ ...round,guideSeen:true })
+    expect((await read(guide+'?workspace='+b.spaceId)).status).toBe(403)
+    const dismiss = (guideKey: string) => read('/orchestrator/api/loom/workbench/personal/dismiss-guide',{method:'POST',
+      headers:{origin:'https://loom.example','x-loom-csrf':logged.csrf,'idempotency-key':'guide-receipt','content-type':'application/json'},
+      body:JSON.stringify({ guideKey })})
+    expect((await dismiss(legacyKey)).status).toBe(409)
+    expect(await (await dismiss(round.guideKey)).json()).toEqual({ ...round,guideSeen:true })
     await sessions.revoke(logged.token)
     expect((await read('/orchestrator/api/loom?installation=mine')).status).toBe(401)
+    expect((await read(guide)).status).toBe(401)
   } finally { if (server.listening) await new Promise<void>(done=>server.close(()=>done())); await f.close() }
 })

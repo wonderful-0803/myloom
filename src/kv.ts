@@ -62,7 +62,12 @@ export const KV = {
   /** Company execution gateway: pairing challenges and registered device directory. */
   gateway: { pairing: family<unknown, [id: string]>('gateway-pairing:'), device: family<unknown, [id: string]>('gateway-device:') },
   drafts: { record: family<QuietDraft, [id: string]>('quiet-draft:') },
-  delegations: { activity: family<DelegationActivity, [id: string]>('delegation-activity:') },
+  delegations: {
+    activity: family<DelegationActivity, [id: string]>('delegation-activity:'),
+    removed: family<{ owner: string; groupSpace?: string; revision: number }, [id: string]>('delegation-removed:'),
+  },
+  /** Private StateStore-backed summary schedules, published reports, and execution records. */
+  groupSummaries: { config: family<unknown>('summary/config/'), report: family<unknown>('summary/report/'), run: family<unknown>('summary/run/') },
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
   sessions: { prompts: family<number[], [session: string]>('session-prompts:') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */
@@ -71,7 +76,8 @@ export const KV = {
   /** Per-Source resolved display names mapping a named ID (such as a Feishu chat ID) to its display name. */
   sources: { labels: family<Record<string, string>, [source: string]>('source-labels:') },
   /** Feishu Workbench onboarding state. Secrets are kept in a private file, never in this KV record. */
-  workbench: { guideSeen: family<{ seen: true }, [portalIdentity: string]>('workbench-intro-v1:'),
+  workbench: { guideSeen: family<{ seen: true }, [guideKey: string]>('workbench-intro:'),
+    legacyGuideSeen: family<{ seen: true }, [portalIdentity: string]>('workbench-intro-v1:'),
     bot: record<WorkbenchBotConnectionRecord | undefined>('workbench-bot-connection') },
   /**
    * GitHub Source: notification cursor and pending retries; per-Issue/PR read cursor shared by notification and polled reads;

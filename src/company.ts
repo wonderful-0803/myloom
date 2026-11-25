@@ -10,14 +10,14 @@ import { NativeOfficeBackend } from './state/native.ts'
 import { packagePath } from './infra/paths.ts'
 import { SqlSessionPersistence } from './dsh-state/provider.ts'
 import type { FeishuWire } from './state/feishu.ts'
-import type { CompanyCapacity } from './state/company-capacity.ts'
+import { CompanyCapacity } from './state/company-capacity.ts'
 import { WorkerToolsSchema } from './state/worker-capabilities.ts'
 import { resolveRoleModel } from './app/role-models.ts'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { MemoryWorkflowAuthority } from './state/memory-workflow.ts'
 import type { ProductAccess } from './state/access.ts'
 
-declare module '@deepseek-ai/cordis' { interface Context { loomCompany: CompanyServer; loomCompanyHost: { wire: FeishuWire; capacity: CompanyCapacity; gatewayHost?: CompanyGatewayHost; appSecret?: () => Promise<string>; contextSince?: string; memoryAuthority?: MemoryWorkflowAuthority; direct?: NonNullable<ProductAccess['direct']> } } }
+declare module '@deepseek-ai/cordis' { interface Context { loomCompany: CompanyServer; loomCompanyHost: { wire: FeishuWire; capacity: CompanyCapacity; gatewayHost?: CompanyGatewayHost; appSecret?: () => Promise<string>; contextSince?: string; memoryAuthority?: MemoryWorkflowAuthority; foreground?: () => Promise<boolean>; direct?: NonNullable<ProductAccess['direct']> } } }
 
 export { NativeOfficeBackend }
 
@@ -27,6 +27,7 @@ export const Config = s.object({ configFile: s.string().required().description('
 const FileConfig = z.object({ tenantId: z.string().min(1), spaceId: z.string().min(1), installationId: z.string().min(1), databaseUrlEnv: z.string().regex(/^LOOM_[A-Z0-9_]+$/),
   appSecretEnv: z.string().regex(/^LOOM_[A-Z0-9_]+$/), legacyWorkspaceRoots: z.array(z.string().startsWith('/')).max(20).default([]), harnessRoot: z.string().startsWith('/').optional(), attachmentHome: z.string().startsWith('/').optional(), blobRoot: z.string().startsWith('/'), scratch: z.string().startsWith('/'),
   origin: z.url(), port: z.number().int().min(1).max(65535).default(3085), cli: z.string().min(1), workerTools: WorkerToolsSchema.default({}), loginMode: z.enum(['feishu', 'feishu-workbench', 'ssh-operator', 'local-operator']).default('feishu-workbench'), nativeState: z.enum(['configured', 'external']).default('configured'),
+  workspaceMemory: z.boolean().default(false),
   gateway: z.object({ host: z.string().min(1).max(255), port: z.number().int().min(1).max(65535).default(3443), tlsKey: z.string().startsWith('/'), tlsCert: z.string().startsWith('/'), identityKey: z.string().startsWith('/'), requestCert: z.boolean().default(false), ca: z.string().startsWith('/').optional() }).strict().optional(),
   remoteExecution: z.object({ environmentId: z.string().min(1).max(200), workspaceId: z.string().min(1).max(200), resourceGrantId: z.string().min(1).max(200), grantRevision: z.number().int().positive(), requestTtlMs: z.number().int().min(5000).max(60000).optional() }).strict().optional() }).strict()
 export async function apply(ctx: Context, config: ReturnType<typeof Config>): Promise<void> {
@@ -41,6 +42,9 @@ export async function apply(ctx: Context, config: ReturnType<typeof Config>): Pr
   const nativeState = value.nativeState === 'external' ? ctx.sessionPersistence : undefined
   if (value.nativeState !== 'external' && ctx.sessionPersistence instanceof SqlSessionPersistence) throw new Error('Select external native state to share the SQL provider lease authority')
   if (nativeState && !(nativeState instanceof SqlSessionPersistence)) throw new Error('External native state requires the SQL SessionPersistence plugin; no local fallback')
+  const memorySpaces = z.array(z.uuid()).parse(JSON.parse(process.env.LOOM_WORKSPACE_MEMORY_SPACES ?? '[]'))
+  const workspaceMemory = !host?.direct && (value.workspaceMemory || memorySpaces.includes(value.spaceId))
+  if (workspaceMemory && !nativeState) throw new Error('Workspace memory requires external native state')
   if (nativeState && (nativeState.authority.scope.tenantId !== value.tenantId || nativeState.authority.scope.spaceId !== value.spaceId)) throw new Error('Company/native state scope mismatch')
   if (nativeState && value.attachmentHome) {
     const attached = ctx.get('attachments') as { root?: string } | undefined
@@ -50,10 +54,12 @@ export async function apply(ctx: Context, config: ReturnType<typeof Config>): Pr
   }
   // An operator explicitly enrolls each workspace and fixes its first eligible event timestamp.
   const contextSpaces = z.record(z.uuid(), z.iso.datetime()).parse(JSON.parse(process.env.LOOM_CONTEXT_RESEARCH_SPACES ?? '{}'))
+  const capacity = host?.capacity ?? (workspaceMemory ? new CompanyCapacity() : undefined)
   const server = await CompanyServer.open({ scope: { tenantId: value.tenantId, spaceId: value.spaceId }, installationId: value.installationId,
     databaseUrl, ...(nativeState ? { store: nativeState.authority.store } : {}), blobRoot: value.blobRoot, scratch: value.scratch, origin: value.origin, port: value.port, cli: value.cli, loginMode: value.loginMode,
     contextResearchSince: host?.contextSince ?? contextSpaces[value.spaceId], botSecretRoot: join(value.blobRoot, '..', 'bot-secrets'),
     ...(host ? { memoryAuthority: host.memoryAuthority, direct: host.direct } : {}),
+    ...(workspaceMemory && capacity ? { workspaceMemory: { capacity, foreground: host?.foreground } } : {}),
     ...(value.gateway ? { gateway: value.gateway } : {}), ...(host?.gatewayHost ? { gatewayHost: host.gatewayHost } : {}), ...(value.remoteExecution ? { remoteExecution: value.remoteExecution } : {}),
     ...(host ? { wire: host.wire, embedded: true } : {}), assets: packagePath('loom', 'dist', 'client'), appSecret: host?.appSecret ?? (async () => {
       const secret = process.env[value.appSecretEnv]; if (!secret) throw new Error('Company app secret environment is missing'); return secret
@@ -74,7 +80,7 @@ export async function apply(ctx: Context, config: ReturnType<typeof Config>): Pr
       }
       if (!finished) throw new Error('Personal task model did not finish')
       return body
-    }, backend: async services => { const backend = new NativeOfficeBackend({ ...services, context: ctx, nativeState, nativeWorker: true, workerTools: value.workerTools, legacyWorkspaceRoots: value.legacyWorkspaceRoots }); return host ? host.capacity.wrap(backend) : backend } })
+    }, backend: async services => { const backend = new NativeOfficeBackend({ ...services, context: ctx, nativeState, nativeWorker: true, workerTools: value.workerTools, legacyWorkspaceRoots: value.legacyWorkspaceRoots }); return capacity ? capacity.wrap(backend) : backend } })
   ctx.effect(() => () => server.stop())
   await server.start()
   ctx.provide('loomCompany', server)

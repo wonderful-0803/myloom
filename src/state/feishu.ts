@@ -26,6 +26,7 @@ export interface FeishuWire {
 export interface FeishuSourceOptions {
   store: StateStore; scope: StateScope; access: ProductAccess; runtime: AsyncTaskRuntime; bot: FeishuBot; wire: FeishuWire
   command?(trigger: Trigger, lease: SessionLease): Promise<boolean>
+  recording?(trigger: Trigger, lease: SessionLease): Promise<boolean>
   health?(state: 'ready' | 'error' | 'paused' | 'starting', detail: string): void
   /** A shared broker holds the original installation lease; group subscriptions use their own scoped lease. */
   contextResearch?: LiveContextResearch
@@ -62,7 +63,8 @@ export class DurableFeishuSource {
       if (config.installation.appId !== bot.appId || config.installation.botId !== bot.botId) throw new StateConflict('Verified bot identity differs from installed mapping')
       return { ...config, directGrant: await access.directGrant(tx) }
     })
-    if (!config.registry.scope({ source: trigger.source, meta: trigger.meta }).listened) return 'filtered'
+    const sourceScope = config.registry.scope({ source: trigger.source, meta: trigger.meta })
+    if (!sourceScope.listened) return 'filtered'
     if (access.direct) {
       if (!config.directGrant?.enabled || trigger.at < config.directGrant.since || trigger.meta.direct !== true || trigger.meta.chatId !== access.direct.chatId || trigger.actor.id !== access.direct.actor) return 'filtered'
     }
@@ -129,13 +131,28 @@ export class DurableFeishuSource {
     // into a source-health failure. Direct calls without the recovery marker
     // retain the strict changed-content guard covered by the contract tests.
     if (priorTrigger && sameMessageIdentity(priorTrigger.value, trigger)
-      && (isRecoveryTrigger(priorTrigger.value) || isRecoveryTrigger(trigger))) return 'duplicate'
+      && (isRecoveryTrigger(priorTrigger.value) || isRecoveryTrigger(trigger)
+        || typeof priorTrigger.value.meta.groupSignalSender === 'string' && priorTrigger.value.text === trigger.text)) return 'duplicate'
     // Recovery can see a message already accepted from the live stream. The history API
     // adds an optional topic marker, so compare the normalized source before handing it to
     // the execution registry; an identical message must be a duplicate, not a new execution.
     if (priorTrigger && sourceHash(priorTrigger.value, priorTrigger.value.text) === sourceHash(trigger, trigger.text)) return 'duplicate'
     const owner = config.group ? groupMaster(config.group, trigger.actor.id) : config.settings.policy.sources.feishu?.allowed.some(value => value.id === trigger.actor.id)
     if (!owner && trigger.meta.direct === true) return 'filtered'
+    if (config.group && ['audio', 'file'].includes(String(trigger.meta.messageType)) && await this.options.recording?.(trigger, lease)) {
+      await store.transaction(scope, async tx => { await tx.leases.assert(lease); await recordFeishuSignal(tx, trigger) })
+      return 'stored'
+    }
+    if (!owner && config.group && config.settings.eval.mode !== 'off' && !trigger.meta.messageType
+      && trigger.text.trim() && sourceScope.observed) {
+      // A workspace's active policy sponsors this candidate. Its original sender cannot issue a direct command or reach an existing Worker.
+      const { addressed: _addressed, ...candidate } = trigger
+      const thread = trigger.threads[0]!
+      const sponsored: Trigger = { ...candidate, actor: { ...trigger.actor, id: config.installation.operator },
+        threads: [{ ...thread, id: thread.id.includes(':batch:') ? thread.id + ':member' : thread.id + ':member:' + trigger.id }],
+        meta: { ...trigger.meta, groupSignalSender: trigger.actor.id } }
+      return runtime.receive({ id: `${trigger.id}/${lease.epoch}`, userId: sponsored.actor.id }, config.installation.id, String(trigger.meta.messageId), sponsored, lease)
+    }
     if (!owner) {
       // Group discussion is context, not authority to create or resume work.
       return store.transaction(scope, async tx => {
@@ -255,7 +272,8 @@ function sourceHash(value: Trigger, text: string): string {
 
 function sameMessageIdentity(a: Trigger, b: Trigger): boolean {
   const am = a.meta as { chatId?: unknown; messageId?: unknown }, bm = b.meta as { chatId?: unknown; messageId?: unknown }
-  const sameAddress = am.chatId === bm.chatId && am.messageId === bm.messageId && a.actor.id === b.actor.id
+  const sender = (value: Trigger) => value.meta.groupSignalSender ?? value.actor.id
+  const sameAddress = am.chatId === bm.chatId && am.messageId === bm.messageId && sender(a) === sender(b)
   // History APIs round timestamps to seconds while the live event may retain
   // milliseconds. The message identity remains authoritative on the recovery
   // path; ordinary live inputs keep the exact timestamp check.

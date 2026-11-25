@@ -57,11 +57,11 @@ export class LiveContextResearch {
         const root = (await tx.get<Trigger>('trigger', rootId))?.value
         if (root && root.meta.chatId === group.chatId && root.at <= trigger.at && Date.parse(root.at) >= now - windowMs) {
           await this.access.source(tx, config.installation.operator, root)
-          messages.push({ scopeKey, id: root.id, authorId: root.actor.id, at: root.at, text: root.text.slice(0, 3000) })
+          messages.push({ scopeKey, id: root.id, authorId: String(root.meta.groupSignalSender ?? root.actor.id), at: root.at, text: root.text.slice(0, 3000) })
         }
       }
     }
-    messages.push({ scopeKey, id: trigger.id, authorId: trigger.actor.id, at: trigger.at, text: trigger.text.slice(0, 3000) })
+    messages.push({ scopeKey, id: trigger.id, authorId: String(trigger.meta.groupSignalSender ?? trigger.actor.id), at: trigger.at, text: trigger.text.slice(0, 3000) })
     const assessment = assessContextOpportunity(messages)
     await tx.put('source-state', key, { authority, messages } satisfies Window, row?.revision ?? 0)
     const receipt: Receipt = { since: this.since, reason: assessment.reason, disposition: 'context', revision, sourceIds: [trigger.id] }

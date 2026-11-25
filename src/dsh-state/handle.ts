@@ -15,6 +15,7 @@ export interface HandleOptions {
   claimToken: string; binding?: NativeWriterBinding
   release(handle: SqlSessionHandle): void
   failure(id: SessionId, error: unknown): void
+  replacement?(tx: StateTransaction, id: SessionId, event: SessionEvent): Promise<void>
 }
 /** One serialized writer. A failed/ambiguous commit is reconciled only against this handle's exact attempted bytes. */
 export class SqlSessionHandle implements SessionHandle {
@@ -120,6 +121,8 @@ export class SqlSessionHandle implements SessionHandle {
         for (const event of batch) {
           const value: NativeEvent = { sessionId: this.id, eventJSON: JSON.stringify(event), sha256: hash(event) }
           await tx.put('native-event', eventKey(this.id, event.seq), value, 0, { relation: hash(this.id) })
+          if (event.surfaceOp && typeof event.surfaceOp === 'object' && event.surfaceOp.op === 'replace')
+            await this.options.replacement?.(tx, this.id, event)
         }
         if (batch.length) await tx.put('native-session', this.id, storedLog({ ...log.value, eventCount: log.value.eventCount + batch.length }), log.revision)
       })

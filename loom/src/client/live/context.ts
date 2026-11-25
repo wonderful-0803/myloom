@@ -2,10 +2,10 @@ import { createContext, useContext, useEffect, useState } from 'react';
 import type { LoomDeliverySetting, LoomResultReceipt, LoomSnapshot } from '../../../../src/app/loom-types';
 import { api, enc, type Request } from './api';
 
-export type Page = 'workspaces' | 'tasks' | 'library' | 'inbox' | 'delegations' | 'codex' | 'sync' | 'settings';
+export type Page = 'workspaces' | 'tasks' | 'library' | 'board' | 'inbox' | 'delegations' | 'codex' | 'sync' | 'settings';
 export type TaskView = 'all' | 'active' | 'attention' | 'done';
 export type LibraryView = 'reports' | 'drafts' | 'sources' | 'memory';
-export type View = TaskView | LibraryView;
+export type View = TaskView | LibraryView | 'history' | 'automation';
 
 export interface Workspace {
   data: LoomSnapshot;
@@ -17,7 +17,7 @@ export interface Workspace {
   run: (work: () => Promise<string | void>) => Promise<boolean>;
   refresh: () => Promise<void>;
   notify: (text: string) => void;
-  /** Switches page; `view` picks a tab or filter on that page, `delegation` narrows tasks/deliverables to one delegation. */
+  /** Switches page; `view` picks a tab or filter on that page, `delegation` selects one delegation's results. */
   go: (page: Page, options?: { view?: View; delegation?: string }) => void;
   openTask: (id: string) => void;
   openDoc: (subject: string, version?: number) => void;

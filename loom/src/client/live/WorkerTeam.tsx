@@ -9,6 +9,7 @@ const members: Record<string, { name: string; avatar: string; description: strin
   meeting: { name: '回声', avatar: new URL('../../../../design-system/loom-lark/worker-icons/meeting.png', import.meta.url).href, description: '转写已确认的录音，从会议材料里整理决定、负责人和待办。' },
   research: { name: '知微', avatar: new URL('../../../../design-system/loom-lark/worker-icons/research.png', import.meta.url).href, description: '查找资料，核对来源，把结论和出处整理给你。' },
   data: { name: '九章', avatar: new URL('../../../../design-system/loom-lark/worker-icons/data.png', import.meta.url).href, description: '按口径汇总数据，核对重复项、缺失值和合计。' },
+  summary: { name: '拾序', avatar: new URL('../../../../design-system/loom-lark/worker-icons/summary.png', import.meta.url).href, description: '按项目和时间核对群聊进展，生成有消息依据的日报和周报。' },
   general: { name: '飞梭', avatar: new URL('../../../../design-system/loom-lark/worker-icons/general.png', import.meta.url).href, description: '接手其他已授权的任务，需要你补充材料时会提醒你。' },
 };
 
@@ -49,7 +50,7 @@ export function WorkerTeam() {
   const team = snapshot.workerTeam.map(role => ({ role, member: profile(role), tasks: active.filter(task => task.specialist?.id === role.id) }));
   team.sort((a, b) => Number(b.tasks.length > 0) - Number(a.tasks.length > 0));
 
-  return <Panel title="Worker Team">
+  return <Panel title="Worker Team" className="lv-workspace-team">
     <ul className="lv-worker-team">
       {team.map(({ role, member, tasks }) => {
         const visible = hint?.id === role.id;
@@ -70,11 +71,12 @@ export function WorkerTeam() {
         </li>;
       })}
     </ul>
-    {active.length > 0 && <div className="lv-worker-jobs">{team.flatMap(({ member, tasks }) => tasks.map(task => {
+    {active.length > 0 && <details className="lv-worker-jobs"><summary>查看 Worker 的任务 <span className="lv-count">{active.length}</span></summary>
+      {team.flatMap(({ member, tasks }) => tasks.map(task => {
       const state = taskState(task, snapshot.paused);
       return <button type="button" className="lv-worker-task" key={task.id} onClick={() => openTask(task.id)}>
         <span className="lv-worker-by">{member.name}</span><span>{task.title}</span><Pill tone={state.tone}>{state.label}</Pill>
       </button>;
-    }))}</div>}
+    }))}</details>}
   </Panel>;
 }

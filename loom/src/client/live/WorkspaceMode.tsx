@@ -38,8 +38,8 @@ export function WorkspaceMode() {
         <span>{person.name || person.id}{person.id === workspace?.operator ? '（管理者，始终保留）' : ''}</span>
       </label>)}</fieldset>}
       <p className="lv-fine">任务授权成员可以发起、查看、暂停和接管本群任务。工作空间管理员还负责维护配置。</p>
-      <p className="lv-fine">未勾选成员的讨论只作为本群资料，不触发任务。静默接单需在“委托”里开启自动执行，并具备群全部消息权限；识别为符合规则的需求后才会开工。观察模式只记录候选需求。</p>
-      <p className="lv-note">支持群文字上下文、任务、接管和原线程报告。录音纪要需在“委托”中授权并配置转写服务；云文档、多维表格和内网资源连接器仍待接入。</p>
+      <p className="lv-fine">到「设置 → 自主处理」开启自动执行后，Loom 可按本群规则处理收到的需求。静默接单需要群全部消息权限。</p>
+      <p className="lv-note">录音纪要需要转写服务就绪并开启自动执行。进度在「任务」，纪要在「资料库 → 交付物」。</p>
     </>}
     <div className="lv-actions"><button type="button" className="lv-btn is-primary" disabled={managementLocked || loading || !workspace || mode === 'group' && (!members || !selected.length)} onClick={() => void run(async () => {
       const result = await api<{ message: string; revision: number }>('/workspace', 'PUT', { mode, revision,

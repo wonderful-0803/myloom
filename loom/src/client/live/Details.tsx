@@ -12,6 +12,40 @@ type Control = 'pause' | 'resume' | 'takeover' | 'return';
 type Version = Pick<LoomArtifact, 'version' | 'author' | 'hash' | 'at' | 'editedVia'>;
 type Doc = { artifact: LoomArtifact; versions: Version[] };
 export type MailResult = { message: string; proposal?: LoomMail };
+const deadlineTime = (value: string) => new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai', dateStyle: 'medium', timeStyle: 'short', hourCycle: 'h23',
+}).format(new Date(value)) + '（北京时间）';
+
+export function DeadlineSheet({ task, onClose }: { task: LoomTask; onClose: () => void }) {
+  const { run, locked, originLabel } = useWorkspace();
+  const request = useWorkspaceRequest();
+  const [date, setDate] = useState('');
+  const deadline = task.deadline!;
+  const start = deadline.scheduledAt ?? deadline.dueAt;
+  const confirm = (event: React.FormEvent) => {
+    event.preventDefault();
+    void run(async () => {
+      await request(`/deadlines/${enc(task.id)}`, 'POST', { scheduledAt: new Date(date + '+08:00').toISOString() });
+      return '已安排开工时间。';
+    });
+  };
+  return <Sheet title={task.title} eyebrow={<>{originLabel && <span className="lv-origin">{originLabel}</span>} <Pill tone={start ? 'wait' : 'attn'}>{start ? '待定时执行' : '待确认时间'}</Pill></>} onClose={onClose}>
+    <section className="lv-block"><h3>飞书原消息</h3>
+      <p className="lv-quote">{deadline.original}</p>
+      {deadline.url && /^https:\/\//i.test(deadline.url) && <a className="lv-link" href={deadline.url} target="_blank" rel="noreferrer">打开飞书原消息</a>}
+    </section>
+    <section className="lv-block"><h3>开工时间</h3>
+      {start ? <p>{deadlineTime(start)}{deadline.confirmedVia === 'request' ? ' · 原消息指定' : deadline.confirmedVia === 'feishu' ? ' · 在飞书确认' : ' · 在工作台确认'}</p>
+        : <><p>已收到需求。请补充具体的开工日期和时间。</p>
+        {deadline.prompt === 'sent' && <p className="lv-fine">可以直接在飞书原话题回复，例如「周五 17:00」。</p>}
+        <form className="lv-form" onSubmit={confirm}>
+          <label className="lv-field">开工日期与时间（北京时间）<input className="lv-input" value={date} required type="datetime-local" disabled={locked} onChange={event => setDate(event.target.value)} /></label>
+          <button type="submit" className="lv-btn is-primary" disabled={locked || !date}>确认开工时间</button>
+        </form></>}
+      {start && <p className="lv-fine">到点后，Loom 会在自动执行开启且工作空间未暂停时开始处理。</p>}
+    </section>
+  </Sheet>;
+}
 
 function TaskDeliveryBlock({ task, version }: { task: LoomTask; version?: number }) {
   const { data, locked, refresh } = useWorkspace();
@@ -56,6 +90,8 @@ export function TaskSheet({ task, onClose }: { task: LoomTask; onClose: () => vo
     {task.specialist && <AssignedWorker worker={task.specialist} />}
     {task.description && task.description !== task.title && <p className="lv-lede">{task.description}</p>}
     <Facts items={[['控制', controlName[task.control.mode]], ['在途操作', task.control.pending], ['创建', when(task.createdAt)], ['更新', when(task.updatedAt)]]} />
+    {task.deadline?.scheduledAt ? <p className="lv-fine">计划开工 {deadlineTime(task.deadline.scheduledAt)}</p>
+      : task.deadline?.dueAt && <p className="lv-fine">原确认交付时间 {deadlineTime(task.deadline.dueAt)}</p>}
     <p className="lv-fine">暂停和接管只作用于这个任务。接管完成后可以编辑已保存的报告，交还后助手从现有成果继续。</p>
     <section className="lv-block"><h3>执行进展</h3><Progress task={task} /></section>
     {task.summary && <section className="lv-block"><h3>最近报告</h3><p className="lv-quote">{task.summary}</p></section>}

@@ -29,6 +29,9 @@ it('links a busy specialist to its original task and removes finished work from 
     await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
     expect(tip.hidden).toBe(true);
     expect(openTask).not.toHaveBeenCalled();
+    const jobs = host.querySelector<HTMLDetailsElement>('.lv-worker-jobs')!;
+    expect(jobs.open).toBe(false);
+    await act(async () => jobs.querySelector('summary')!.click());
     await act(async () => host.querySelector<HTMLButtonElement>('.lv-worker-task')!.click());
     expect(openTask).toHaveBeenCalledWith('t1');
     await show([{ ...task, control: { mode: 'human' } }]);

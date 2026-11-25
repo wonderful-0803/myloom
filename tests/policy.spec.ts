@@ -300,6 +300,19 @@ describe('assessment outcomes', () => {
     expect(settingsPolicy(auto, scope).admitsInferred([])).toBe(false)
     expect(settingsPolicy(settings('observe'), scope).admitsInferred([enabled])).toBe(false)
   })
+  it('routes clear explicit work without a rule and only records unaddressed group work without a rule', () => {
+    const current = settings('auto'), input = accept(current, false)
+    const group = unaddressed({ meta:{ direct:false, loomSpace:'fixture-group' } })
+    expect(assessmentOutcome({ ...input, direction:undefined }, current, 'explicit', [{ ...group, addressed:'mention' }]))
+      .toMatchObject({ kind:'accept', rules:[], title:input.title })
+    expect(assessmentOutcome({ ...input, direction:{ ...direction, implementation_requested:false } }, current, 'explicit').kind).toBe('accept')
+    expect(assessmentOutcome({ ...input, direction:{ ...direction, requires_design_decision:true } }, current, 'explicit').kind).toBe('ignore')
+    for (const mode of ['auto','observe'] as const) expect(assessmentOutcome(input, settings(mode), 'inferred', [group]))
+      .toMatchObject({ kind:'ignore', audit:{ workSignal:true, proposal:{ title:input.title } } })
+    expect(assessmentOutcome({ ...input, decision:'ignore' }, current, 'inferred', [group]).audit).not.toHaveProperty('workSignal')
+    expect(assessmentOutcome(input, current, 'inferred', [{ ...group, meta:{ ...group.meta, historyImport:'fixture-import' } }]).audit).not.toHaveProperty('workSignal')
+    expect(assessmentOutcome(input, { ...current, eval:{ ...current.eval, mode:'off' } }, 'inferred', [group]).audit).not.toHaveProperty('workSignal')
+  })
 })
 
 describe('admission table settings', () => {

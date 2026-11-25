@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { GroupSpaces } from './GroupSpaces';
 import { api } from './api';
-vi.mock('./api', () => ({ api: vi.fn(), enc: encodeURIComponent, message: (e: unknown) => e instanceof Error ? e.message : String(e), modeName: { observe: '仅观察', auto: '自动执行' } }));
+vi.mock('./api', async original => ({ ...await original<typeof import('./api')>(), api:vi.fn() }));
 let host: HTMLDivElement, root: Root, meta: HTMLMetaElement;
 const id = '11111111-1111-4111-8111-111111111111';
 beforeEach(() => {
@@ -13,7 +13,7 @@ beforeEach(() => {
   host = document.createElement('div'); document.body.append(host); root = createRoot(host); vi.mocked(api).mockReset();
 });
 afterEach(async () => { await act(async () => root.unmount()); host.remove(); meta.remove(); });
-const button = (text: string) => [...host.querySelectorAll('button')].find(item => item.textContent === text)!;
+const button = (text: string) => [...document.querySelectorAll('button')].find(item => item.textContent === text)!;
 const directory = { groups: [{ spaceId: id, chatId: 'oc_a', name: 'Group A', enabled: true, mode: 'auto', state: 'ready', revision: 4, canManage: true }], canManage: true, operator: 'ou_owner', maxGroups: 20 };
 it('keeps the personal and single-group application free of multi-group requests', async () => {
   meta.remove(); await act(async () => root.render(<GroupSpaces />)); expect(api).not.toHaveBeenCalled(); expect(host.textContent).toBe('');
@@ -30,7 +30,7 @@ it('loads the directory only on the workspace page once a group is selected', as
 });
 async function setChat(value: string) {
   if (button('手动输入')) await act(async () => button('手动输入').click());
-  const input = host.querySelector<HTMLInputElement>('input[list], input[placeholder]')!;
+  const input = document.querySelector<HTMLInputElement>('input[list], input[placeholder]')!;
   await act(async () => {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input,value);
     input.dispatchEvent(new Event('input',{bubbles:true}));
@@ -43,6 +43,7 @@ it('submits one admission action with safe defaults and holds the request ID acr
     return directory as never;
   });
   await act(async () => root.render(<GroupSpaces />)); await act(async () => button('管理接入群').click());
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain('接入工作群');
   expect(button('一键接入工作群').disabled).toBe(true);
   await setChat('演示群');
   await act(async () => button('一键接入工作群').click());
@@ -50,7 +51,7 @@ it('submits one admission action with safe defaults and holds the request ID acr
   expect(first[2]).toEqual({reference:'演示群',mode:'observe',requestId:expect.any(String)});
   await act(async () => button('一键接入工作群').click());
   expect(api).toHaveBeenLastCalledWith(...first);
-  expect(host.querySelector('[role="alert"]')?.textContent).toContain('核验未完成');
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain('核验未完成');
   expect(vi.mocked(api).mock.calls.some(call => call[0].includes('/members'))).toBe(false);
 });
 it('explains modes on click and sends only explicitly selected additional members', async () => {

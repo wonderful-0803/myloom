@@ -40,17 +40,19 @@ for (const dialect of ['sqlite', 'postgres'] as const) (dialect === 'postgres' &
     expect(await source.ingest(question, lease)).toBe('duplicate')
     await source.ingest(event('repeated-question', q, 14000, 'ou_owner'), lease)
     runtime.start()
-    await expect.poll(async () => f.store.transaction(f.scope, async tx => (await tx.scan<Decision>('decision')).length), { timeout: 12_000 }).toBe(2)
+    await expect.poll(async () => f.store.transaction(f.scope, async tx => (await tx.scan<Decision>('decision')).length), { timeout: 12_000 }).toBe(5)
     await f.store.transaction(f.scope, async tx => {
       const receipts = await tx.scan<{ disposition: string; opportunityId?: string }>('audit', { relation: 'context.decisions' })
       expect(receipts).toHaveLength(4)
-      expect(receipts.filter(r => r.value.opportunityId)).toHaveLength(2)
-      expect(new Set(receipts.filter(r => r.value.opportunityId).map(r => r.value.opportunityId)).size).toBe(1)
+      const opportunities = receipts.filter(r => r.value.opportunityId)
+      expect(opportunities).toHaveLength(3)
+      expect(new Set(opportunities.map(r => r.value.opportunityId)).size).toBe(1)
+      expect(opportunities.every(r => r.value.disposition === (mode === 'auto' ? 'eligible' : 'observed'))).toBe(true)
       const tickets = await tx.scan<Ticket>('ticket')
       expect(tickets).toHaveLength(mode === 'auto' ? 1 : 0)
       if (tickets[0]) {
         expect(tickets[0].value.mandate.actor.id).toBe('ou_owner')
-        expect((await tx.get<string[]>('kv', KV.group.reads(tickets[0].id)))?.value.length).toBeGreaterThanOrEqual(3)
+        expect((await tx.get<string[]>('kv', KV.group.reads(tickets[0].id)))?.value.length).toBeGreaterThanOrEqual(2)
       }
     })
   }, 18_000)

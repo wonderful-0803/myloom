@@ -290,6 +290,7 @@ export class LoomWorkspace {
       }
       if (method === 'POST' && path.length === 1) return this.host.delegations.create(owner, await body())
       if ((method === 'PUT' || method === 'PATCH') && subject && path.length === 2) return this.host.delegations.update(owner, subject, await body(), method === 'PATCH')
+      if (method === 'DELETE' && subject && path.length === 2) return this.host.delegations.remove(owner, subject, await body())
     }
     if (kind === 'artifacts' && subject && path.length === 2 && method === 'GET') {
       const at = query.version === undefined ? undefined : z.coerce.number().int().positive().parse(query.version)
