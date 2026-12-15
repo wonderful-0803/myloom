@@ -30,6 +30,8 @@ export function groupCompanyConfig(primary: Record<string, unknown>, paths: { sp
   const value: Record<string, unknown> = { ...primary, spaceId: paths.spaceId, attachmentHome: paths.attachmentHome, scratch: paths.scratch, legacyWorkspaceRoots: [] }
   delete value.gateway
   delete value.remoteExecution
+  delete value.sharedContext
+  delete value.teamProjects
   return value
 }
 export interface CompanyGroupsOptions {
@@ -61,13 +63,15 @@ export class CompanyGroups {
   }
   private scope(record: CompanyGroupRecord): StateScope { return { tenantId: this.options.primary.scope.tenantId, spaceId: record.spaceId } }
   private records() { return this.options.store.transaction(this.options.primary.scope, async tx => Catalog.parse((await tx.get('installation', 'group-directory'))?.value).groups) }
-  private async recordAccess(record: CompanyGroupRecord, actor?: string) {
-    const primary = await this.options.store.transaction(this.options.primary.scope, tx => this.options.primary.access.configuration(tx))
-    const access = new ProductAccess(this.options.primary.installationId)
+  private async recordAccess(record: CompanyGroupRecord, actor?: string, installation?: Installation, updates = false) {
+    const primary = installation ?? (await this.options.store.transaction(this.options.primary.scope, tx => this.options.primary.access.configuration(tx))).installation
+    const server = this.servers.get(record.spaceId)
+    const access = server?.access ?? new ProductAccess(this.options.primary.installationId)
     return this.options.store.transaction(this.scope(record), async tx => {
       const config = await (actor ? access.user(tx, actor) : access.configuration(tx))
-      if (config.group?.chatId !== record.chatId || config.installation.operator !== (record.operator ?? primary.installation.operator) || ['appId', 'botId', 'tenantKey'].some(key => config.installation[key as keyof Installation] !== primary.installation[key as keyof Installation])) throw new AccessDenied('Group installation differs from the shared bot')
-      return config
+      if (config.group?.chatId !== record.chatId || config.installation.operator !== (record.operator ?? primary.operator) || ['appId', 'botId', 'tenantKey'].some(key => config.installation[key as keyof Installation] !== primary[key as keyof Installation])) throw new AccessDenied('Group installation differs from the shared bot')
+      const snapshotVersion = updates && actor && server ? await server.product.snapshotVersion(tx, actor) : undefined
+      return { ...config, snapshotVersion }
     })
   }
   private async operator(actor: string) {
@@ -100,7 +104,7 @@ export class CompanyGroups {
     }
     throw new AccessDenied('No current workspace membership')
   }
-  async list(actor: string) {
+  async list(actor: string, updates = false) {
     const items = []
     const primary = await this.options.store.transaction(this.options.primary.scope, tx => this.options.primary.access.configuration(tx))
     for (const record of await this.records()) {
@@ -109,11 +113,12 @@ export class CompanyGroups {
         continue
       }
       try {
-        const config = await this.recordAccess(record, actor)
+        const config = await this.recordAccess(record, actor, primary.installation, updates)
         const server = this.servers.get(record.spaceId)
         items.push({ spaceId: record.spaceId, chatId: record.chatId, name: config.group?.name ?? record.name, enabled: config.settings.sources.feishu?.enabled === true,
           mode: config.settings.eval.mode, revision: config.row.value.revision, state: server?.sourceHealth ?? 'error',
-          ...(server?.sourceHealthDetail ? { detail: server.sourceHealthDetail } : {}), canManage: actor === config.installation.operator })
+          ...(server?.sourceHealthDetail ? { detail: server.sourceHealthDetail } : {}), canManage: actor === config.installation.operator,
+          ...(config.snapshotVersion && { snapshotVersion: config.snapshotVersion }) })
       } catch (error) { if (!(error instanceof AccessDenied)) throw error }
     }
     const primaryOperator = actor === primary.installation.operator
@@ -129,6 +134,14 @@ export class CompanyGroups {
     const server = this.servers.get(record.spaceId)
     if (!server) throw new StateConflict('群工作空间尚未就绪，请管理员重试接入。')
     return server.product
+  }
+  sharedContext() {
+    const pilots = [...this.servers.values()].flatMap(server => server.product.options.sharedContext ?? [])
+    return pilots.length === 1 ? pilots[0] : undefined
+  }
+  teamProjects() {
+    const pilots = [...this.servers.values()].flatMap(server => server.teamProjects ?? [])
+    return pilots.length === 1 ? pilots[0] : undefined
   }
   async gateway(actor: string, id?: string): Promise<GatewayHttpControl | undefined> {
     const record = (await this.records()).find(value => value.spaceId === (id ?? this.options.primary.scope.spaceId))

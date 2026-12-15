@@ -1,6 +1,12 @@
 import React from 'react';
 
 const paths = {
+  focus: <><circle cx="12" cy="12" r="9" /><circle cx="12" cy="12" r="3" /></>,
+  board: <><rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="M3 10h18M9 10v10" /></>,
+  sidebar: <><rect x="3" y="4" width="18" height="16" rx="3" /><path d="M9 4v16" /></>,
+  more: <><circle cx="5" cy="12" r="1" /><circle cx="12" cy="12" r="1" /><circle cx="19" cy="12" r="1" /></>,
+  external: <><path d="M12 5H5v14h14v-7M13 5h6v6m0-6-8 8" /></>,
+  appearance: <><circle cx="12" cy="12" r="9" /><path d="M12 3v18m0-18a9 9 0 0 1 0 18Z" fill="currentColor" /></>,
   overview: <><rect x="3" y="3" width="7" height="7" rx="1.5" /><rect x="14" y="3" width="7" height="7" rx="1.5" /><rect x="3" y="14" width="7" height="7" rx="1.5" /><rect x="14" y="14" width="7" height="7" rx="1.5" /></>,
   tasks: <><rect x="4" y="3" width="16" height="18" rx="2" /><path d="m8 9 1 1 2-2m3 1h3M8 15h3m3 0h3" /></>,
   events: <><path d="M3 12h4l3-8 4 16 3-8h4" /></>,
@@ -17,8 +23,10 @@ const paths = {
   play: <path d="m8 5 11 7-11 7Z" />,
   check: <path d="m5 12 4 4L19 6" />,
   clock: <><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></>,
+  history: <path d="M3 12a9 9 0 1 0 3-6.7L3 8m0-5v5h5" />,
   alert: <><path d="m12 3 10 18H2Z" /><path d="M12 9v4m0 4h.01" /></>,
   download: <><path d="M12 3v12m-4-4 4 4 4-4M4 16v4h16v-4" /></>,
+  upload: <path d="M12 15V3m-5 5 5-5 5 5M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4" />,
   message: <path d="M21 14a3 3 0 0 1-3 3H9l-6 4V6a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3Z" />,
   calendar: <><rect x="3" y="5" width="18" height="16" rx="2" /><path d="M7 3v4m10-4v4M3 11h18m-13 4h2m4 0h2" /></>,
   code: <><path d="m8 6-6 6 6 6m8-12 6 6-6 6m-3-14-2 16" /></>,

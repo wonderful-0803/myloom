@@ -1,13 +1,16 @@
 import { KV } from '../kv.ts'
 import { z } from 'zod'
-import { GROUP_BRIEF_RULE } from '../group-mode.ts'
-import { checkedImText } from '../infra/text.ts'
+import { GROUP_BRIEF_RULE, inGroup } from '../group-mode.ts'
+import { checkedImText, IM_WORDS, wordCount } from '../infra/text.ts'
 /** Fixed-version result attachments with current authorization and committed attempt receipts. */
-import type { Ticket, Trigger, WorkerReport } from '../core/index.ts'
+import type { Decision, Ticket, Trigger, WorkerReport } from '../core/index.ts'
 import type { DeliverySetting, ResultReceipt } from '../app/result-delivery.ts'
 import type { MailBinding } from '../app/feishu-mail.ts'
 import type { LoomDeliverySetting } from '../app/loom-types.ts'
-import type { ProductAccess } from './access.ts'
+import { AccessDenied, type ProductAccess } from './access.ts'
+import type { CodexWorkers } from './codex-workers.ts'
+import { TeamProjectRosterUnavailable } from './team-projects.ts'
+import { feishuTriggerId } from '../sources/feishu-trigger.ts'
 import type { ArtifactManifest, DurableArtifacts } from './artifacts.ts'
 import type { FeishuWire } from './feishu.ts'
 import type { StateScope, StateStore, StateTransaction } from './ports.ts'
@@ -19,13 +22,34 @@ import type { DeliveryIntent } from './outbox.ts'
 
 interface ResultIntent extends ResultReceipt {
   target: { messageId?: string; userId?: string; threaded: boolean }
-  inline?: true
+  inline?: true | 'explicit-reply'
   automaticRecording?: true
+  codexWorker?: true
 }
 export interface ResultOptions {
   store: StateStore; scope: StateScope; access: ProductAccess; artifacts: DurableArtifacts; wire: FeishuWire
+  codexWorker?: CodexWorkers
   /** Trusted owner mailbox bridge. Must verify the exact saved binding again, with no arbitrary recipients. */
   mail?: { binding(actor: string): Promise<MailBinding>; send(intent: ResultReceipt, bytes: Buffer, signal: AbortSignal): Promise<string> }
+}
+function stillAuthorized(value: ResultIntent, config: Awaited<ReturnType<ProductAccess['configuration']>>, ticket: Ticket): boolean {
+  if (!value.inline && !value.automaticRecording && !value.codexWorker) return true
+  return !config.settings.paused && config.policy.revalidate(ticket.mandate)
+    && (value.codexWorker || value.inline === 'explicit-reply' || config.settings.eval.mode === 'auto')
+}
+
+async function codexTopic(tx: StateTransaction, access: ProductAccess, ticket: Ticket, origin: Trigger) {
+  const { group } = await access.configuration(tx)
+  const messageId = origin.meta.messageId, rootId = origin.meta.rootId ?? messageId
+  if (!group || !inGroup(origin, group) || origin.meta.direct !== false || origin.channel?.address.messageId !== messageId
+    || typeof rootId !== 'string' || !/^om_[A-Za-z0-9_-]+$/.test(rootId)) throw new StateConflict('本机 Codex 的原飞书话题不可用。')
+  if (rootId !== messageId) {
+    const root = (await tx.get<Trigger>('trigger', feishuTriggerId(rootId)))?.value
+    if (!root || !inGroup(root, group) || root.meta.direct !== false || root.meta.messageId !== rootId)
+      throw new StateConflict('本机 Codex 的原飞书话题不可用。')
+    await access.source(tx, ticket.mandate.actor.id, root)
+  }
+  return { messageId: rootId, threaded: true }
 }
 /** Reuses existing delivery settings/receipt shapes while moving their authority and CAS to external state. */
 export class DurableResults {
@@ -43,10 +67,12 @@ export class DurableResults {
     return this.options.store.transaction(this.options.scope, tx => this.viewIn(tx, actor, ticketId))
   }
   async viewIn(tx: StateTransaction, actor: string, ticketId?: string): Promise<{ setting: LoomDeliverySetting; receipts: ResultReceipt[] }> {
-      if (ticketId) await this.options.access.ticket(tx, actor, ticketId)
-      const current = await this.effective(tx, actor, ticketId)
-      const receipts = (await tx.scan<ResultReceipt>('kv', { relation: 'results.receipt', limit: 100 })).map(row => row.value).filter(value => value.owner === actor && (!ticketId || value.ticketId === ticketId))
-      return { setting: { mode: current.setting.mode, effectiveMode: current.mode, revision: current.setting.revision, ...(current.binding ? { address: current.binding.address } : {}) }, receipts }
+    const ticket = ticketId ? await this.options.access.ticket(tx, actor, ticketId) : undefined
+    const current = await this.effective(tx, actor, ticketId)
+    const textFields: Record<string, string> = { owner: ticket?.mandate.actor.id ?? actor }
+    if (ticket) textFields.ticketId = ticket.id
+    const receipts = (await tx.scan<ResultReceipt>('kv', { relation: 'results.receipt', textFields, limit: 100 })).map(row => row.value)
+    return { setting: { mode: current.setting.mode, effectiveMode: current.mode, revision: current.setting.revision, ...(current.binding ? { address: current.binding.address } : {}) }, receipts }
   }
   async save(actor: string, input: { mode: 'default' | 'feishu' | 'none' | 'mail'; revision: number; mailboxKey?: string }, ticketId?: string) {
     const binding = input.mode === 'mail' ? await this.options.mail?.binding(actor) : undefined
@@ -72,13 +98,26 @@ export class DurableResults {
     await this.options.access.artifact(tx, actor, ticket.id, 'read', manifest)
     const current = await this.effective(tx, actor, ticket.id), fence = (await control(tx, ticket.id)).value
     const origin = (await tx.get<Trigger>('trigger', ticket.origin.triggerId))!.value
-    const inline = ticket.mandate.basis.rules?.includes(GROUP_BRIEF_RULE.id)
+    const codex = ticket.execution?.target?.kind === 'codex-worker'
+    const brief = ticket.mandate.basis.rules?.includes(GROUP_BRIEF_RULE.id)
     const automaticRecording = manifest.recording && 'authorizedBy' in manifest.recording
     let sameChat = true
     for (const source of manifest.sources) if ((await tx.get<Trigger>('trigger', source.triggerId))?.value.meta.chatId !== origin.meta.chatId) sameChat = false
-    if (inline && (!sameChat || origin.meta.direct !== false || !origin.channel || origin.channel.address.messageId !== origin.meta.messageId))
+    const originalTopic = sameChat && origin.meta.direct === false && origin.channel
+      && origin.channel.address.messageId === origin.meta.messageId
+    if ((brief || codex) && !originalTopic)
       throw new StateConflict('Group brief delivery requires the original group topic')
-    const target = sameChat ? { messageId: String(origin.meta.messageId), threaded: origin.meta.direct !== true } : { userId: actor, threaded: false }
+    const config = await this.options.access.configuration(tx)
+    const reply = !manifest.file && originalTopic && config.group && inGroup(origin, config.group)
+      && origin.addressed === 'mention' && ticket.mandate.strength === 'explicit' && report.summary && wordCount(report.summary) <= IM_WORDS
+      && (await tx.get<Decision>('decision', ticket.decisionId))?.value.audit?.replyInThread === true
+    if (codex) {
+      if (!this.options.codexWorker) throw new AccessDenied()
+      await this.options.codexWorker.checkDeliveryIn(tx, ticket)
+    }
+    const inline = codex ? manifest.file ? undefined : true : brief ? true : reply ? 'explicit-reply' : undefined
+    const target = codex ? await codexTopic(tx, this.options.access, ticket, origin) : sameChat
+      ? { messageId: String(origin.meta.messageId), threaded: origin.meta.direct !== true } : { userId: actor, threaded: false }
     const id = hash({ ticketId: ticket.id, version, mode: current.mode, target: current.mode === 'mail' ? current.binding?.key : target })
     if (await tx.get('kv', KV.results.receipt(id))) return
     const at = new Date(await tx.now()).toISOString()
@@ -86,7 +125,7 @@ export class DurableResults {
       status: current.mode === 'none' ? 'local' : current.mode === 'mail' && (!this.options.mail || manifest.file || !current.binding) || current.mode === 'feishu' && !inline && !this.options.wire.file ? 'blocked' : 'queued',
       at, updatedAt: at, destination: current.mode === 'none' ? '仅保存在 Loom' : current.mode === 'mail' ? current.binding?.address ?? '尚未绑定邮箱' : sameChat ? '飞书原线程' : '本人私聊',
       taskUpdatedAt: ticket.updatedAt, controlRevision: fence.revision, authority: current.authority, target, ...(current.binding ? { binding: current.binding } : {}),
-      ...(inline ? { inline: true } : {}), ...(automaticRecording ? { automaticRecording: true } : {}),
+      ...(inline ? { inline } : {}), ...(automaticRecording ? { automaticRecording: true } : {}), ...(codex ? { codexWorker: true } : {}),
       ...(manifest.file ? { fileHash: manifest.file.sha256, filename: manifest.filename } : {}) }
     await tx.put('kv', KV.results.receipt(id), receipt, 0, { relation: 'results.receipt', active: receipt.status === 'queued' })
     if (receipt.status === 'queued') await tx.jobs.enqueue('product.result', id, { id })
@@ -111,35 +150,65 @@ export class DurableResults {
       if (preceding.length === 1000) throw new StateConflict('Result delivery requires paginated outbox reconciliation')
       if (preceding.some(row => ['pending', 'sending', 'unknown'].includes(row.value.status))) return { wait: true as const }
       const ticket = await access.ticket(tx, value.owner, value.ticketId), effective = await this.effective(tx, value.owner, value.ticketId)
-      const config = await access.configuration(tx), automatic = value.inline || value.automaticRecording
+      const config = await access.configuration(tx)
       const head = (await tx.get<number>('artifact-head', ticket.id))?.value
       if (ticket.updatedAt !== value.taskUpdatedAt || ticket.ended?.outcome !== 'completed' || head !== value.version || effective.authority !== value.authority
-        || automatic && (config.settings.paused || config.settings.eval.mode !== 'auto' || !config.policy.revalidate(ticket.mandate))) {
+        || !stillAuthorized(value, config, ticket)) {
         await tx.put('kv', id, { ...value, status: 'cancelled', detail: '任务、版本或授权已变化。' }, row.revision, { relation: 'results.receipt' }); return undefined
       }
       const fence = await requireAgent(tx, ticket.id, value.controlRevision)
       if (fence.value.operations.length) return { wait: true as const }
-      return { value }
+      return { value, ticket }
     })
     if (!prepared) return { state: 'done' }
     if ('wait' in prepared) return { state: 'retry', delayMs: 1000 }
-    const { value } = prepared, fixed = await artifacts.read(value.owner, value.ticketId, value.version, !value.inline)
+    const { value } = prepared
+    if (value.codexWorker) {
+      try {
+        if (!this.options.codexWorker) throw new AccessDenied()
+        await this.options.codexWorker.checkDelivery(prepared.ticket)
+      } catch (error) {
+        if (error instanceof TeamProjectRosterUnavailable) return { state: 'retry', delayMs: 2000 }
+        if (!(error instanceof AccessDenied)) throw error
+        await store.transaction(scope, async tx => {
+          const row = await tx.get<ResultIntent>('kv', id)
+          if (row?.value.status === 'queued') await tx.put('kv', id, { ...row.value, status: 'cancelled',
+            detail: '本机 Codex 或飞书群授权已变化。' }, row.revision, { relation: 'results.receipt' })
+        })
+        return { state: 'done' }
+      }
+    }
+    const fixed = await artifacts.read(value.owner, value.ticketId, value.version, !value.inline)
     if (fixed.manifest.recording && !fixed.manifest.file) return { state: 'hold', reason: '录音会议纪要须生成 Word 文件后才能交付。' }
     const text = value.inline ? checkedImText(fixed.bytes.toString('utf8')) : undefined
     if (value.mode === 'mail' && (await this.options.mail!.binding(value.owner)).key !== value.binding?.key) return { state: 'hold', reason: 'Mailbox binding changed' }
     await job.assertCurrent()
-    await store.transaction(scope, async tx => {
+    const sending = await store.transaction(scope, async tx => {
       await access.artifact(tx, value.owner, value.ticketId, 'read', fixed.manifest)
       const fence = await requireAgent(tx, value.ticketId, value.controlRevision), row = (await tx.get<ResultIntent>('kv', id))!, effective = await this.effective(tx, value.owner, value.ticketId)
       const config = await access.configuration(tx)
-      const ticket = value.inline || value.automaticRecording ? await access.ticket(tx, value.owner, value.ticketId) : undefined
+      const ticket = value.inline || value.automaticRecording || value.codexWorker ? await access.ticket(tx, value.owner, value.ticketId) : undefined
       if (row.value.status !== 'queued' || fence.value.operations.length || effective.authority !== value.authority
-        || ticket && (config.settings.paused || config.settings.eval.mode !== 'auto' || !config.policy.revalidate(ticket.mandate))
+        || ticket && !stillAuthorized(value, config, ticket)
         || (await tx.get<number>('artifact-head', value.ticketId))?.value !== value.version) throw new StateConflict('Result authorization changed before dispatch')
+      if (value.codexWorker && ticket) {
+        try {
+          if (!this.options.codexWorker || ticket.updatedAt !== value.taskUpdatedAt || ticket.ended?.outcome !== 'completed') throw new AccessDenied()
+          await this.options.codexWorker.checkDeliveryIn(tx, ticket)
+          const origin = (await tx.get<Trigger>('trigger', ticket.origin.triggerId))!.value
+          if (hash(await codexTopic(tx, access, ticket, origin)) !== hash(value.target)) throw new AccessDenied()
+        } catch (error) {
+          if (!(error instanceof AccessDenied || error instanceof StateConflict)) throw error
+          await tx.put('kv', id, { ...value, status: 'cancelled', detail: '本机 Codex 或飞书话题授权已变化。' }, row.revision, { relation: 'results.receipt' })
+          return false
+        }
+      }
       fence.value.operations.push({ id: operation, status: 'running', at: await tx.now() }); fence.value.drained = false
       await tx.put('control', value.ticketId, fence.value, fence.revision)
       await tx.put('kv', id, { ...value, status: 'sending' }, row.revision, { relation: 'results.receipt', active: true })
+      return true
     })
+    if (!sending) return { state: 'done' }
     let receipt: string | undefined
     try {
       receipt = value.mode === 'mail' ? await this.options.mail!.send(value, fixed.bytes, job.signal)

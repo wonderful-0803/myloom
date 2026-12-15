@@ -57,6 +57,8 @@ const model = createServer(async (req, res) => {
     let name, input
     if (envelope && !task) {
       name = 'orchestrator_eval_decide'; input = { decision: 'accept', title: 'Fictional work summary', scope: 'Only the supplied group record.', worktree_name: 'group-summary', rule_assessments: envelope.rules.map((r, i) => ({ rule_id: r.id, matched: i === 0, reason: 'Supplied fictional summary' })), direction: { implementation_requested: true, target_basis: 'specified', requires_design_decision: false, evidence: 'Explicit summary request' }, intent_evidence: 'Only supplied records', reason: 'Known task and source' }
+      const trigger = envelope.candidate.triggers.at(-1)
+      input.work_signal = { kind: 'request', subject: 'Fictional work summary', evidence: [{ id: trigger.id, quote: trigger.text.slice(0, 400) }] }
     } else {
       assert.ok(task); const ticket = outputs.findLast(x => x.ticket)?.ticket, trigger = outputs.findLast(x => x.trigger)?.trigger
       if (!ticket) { name = 'orchestrator_read'; input = { resource: 'ticket/' + task.ticket_id } }

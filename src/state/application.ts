@@ -12,6 +12,12 @@ import type { DeliveryIntent } from './outbox.ts'
 import { StateConflict, validateScope } from './ports.ts'
 import type { SessionLease, StateScope, StateStore, StateTransaction } from './ports.ts'
 import { FEISHU_INTAKE_WINDOW_MS, recordFeishuSignal } from './signals.ts'
+import { nativeStopProved, type NativeOwner } from '../dsh-state/recovery.ts'
+import { requestsRunner } from '../execution/company.ts'
+import { hasUnresolvedRunnerRequests } from '../execution/gateway.ts'
+import type { TaskIntervention } from './task-material.ts'
+import { needsFinalWorkerReport, taskNextStep, unfinishedWorkerTurn } from './worker-turn.ts'
+import { clarificationRequest } from './group-request.ts'
 
 export interface CommandIdentity { id: string; userId: string }
 export interface CommandContext extends CommandIdentity { name: string; ticketId?: string; triggerId?: string; installationId?: string }
@@ -81,8 +87,8 @@ export class AsyncOrchestrator {
           release: id => { cancelled.push({ kind: 'domain.assess', key: id }) },
         },
         executor: {
-          start: (ticket, assignment) => { effects.push({ kind: 'domain.launch', key: assignment.id, value: { ticketId: ticket.id, assignmentId: assignment.id } }) },
-          deliver: (ticket, assignment) => { effects.push({ kind: 'domain.input', key: assignment.id, value: { ticketId: ticket.id, assignmentId: assignment.id } }) },
+          start: (ticket, assignment) => { effects.push({ kind: ticket.execution?.target?.kind === 'codex-worker' ? 'codex-worker.launch' : 'domain.launch', key: assignment.id, value: { ticketId: ticket.id, assignmentId: assignment.id } }) },
+          deliver: (ticket, assignment) => { effects.push({ kind: ticket.execution?.target?.kind === 'codex-worker' ? 'codex-worker.input' : 'domain.input', key: assignment.id, value: { ticketId: ticket.id, assignmentId: assignment.id } }) },
           stop: (ticket, assignment, reason) => { effects.push({ kind: 'domain.stop', key: assignment.id, value: { ticketId: ticket.id, assignmentId: assignment.id, reason } }) },
         },
         outbox: {
@@ -152,7 +158,7 @@ export class AsyncOrchestrator {
         outcome = await this.options.deciding?.(tx, triggerId, outcome) ?? outcome
         if (outcome.kind === 'accept' && outcome.audit?.contextOpportunity && !this.options.contextResearch)
           outcome = { kind: 'ignore', evalId: outcome.evalId, reason: '此工作空间已关闭讨论机会判断' }
-        const result = this.options.contextResearch && outcome.kind === 'accept' && outcome.rules?.includes('office-research')
+        const result = this.options.contextResearch && outcome.kind === 'accept' && (outcome.rules?.includes('office-research') || outcome.audit?.workFrequency)
           ? await this.options.contextResearch.decide(tx, engine.candidate(triggerId), outcome, reviewed => engine.decide(triggerId, reviewed))
           : engine.decide(triggerId, outcome)
         await this.options.decided?.(tx, result)
@@ -200,11 +206,20 @@ export class AsyncOrchestrator {
     return this.command({ ...identity, name: 'workerFact', ticketId }, { ticketId, assignmentId, lease: leaseIdentity(lease), controlRevision, fact },
       [{ family: 'ticket', id: ticketId }], async (engine, tx) => {
         await this.writer(tx, ticketId, assignmentId, lease); await requireAgent(tx, ticketId, controlRevision)
-        if ((await tx.get<Ticket>('ticket', ticketId))?.value.assignments.at(-1)?.id !== assignmentId) throw new StateConflict('Stale assignment callback')
+        const ticket = (await tx.get<Ticket>('ticket', ticketId))?.value, assignment = ticket?.assignments.at(-1)
+        if (!ticket || assignment?.id !== assignmentId) throw new StateConflict('Stale assignment callback')
         switch (fact.kind) {
           case 'inputsDelivered': return engine.inputsDelivered(ticketId, assignmentId, fact.inputIds)
           case 'inputsRead': return engine.inputsRead(ticketId, fact.inputIds)
-          case 'turnEnded': return engine.turnEnded(ticketId, assignmentId)
+          case 'turnEnded': {
+            if (!ticket.ended && assignment.state === 'running' && assignment.report?.state === 'progress' && !ticket.undelivered.length) {
+              const report: WorkerReport = { state: 'waiting', nextStep: { kind: 'continue' },
+                summary: unfinishedWorkerTurn + '。\n\n' + assignment.report.summary }
+              const updated = engine.report(ticketId, report)
+              await this.options.reported?.(tx, updated, report)
+            }
+            return engine.turnEnded(ticketId, assignmentId)
+          }
           case 'deliveryFailed': return engine.deliveryFailed(ticketId, assignmentId, fact.error)
         }
       })
@@ -219,12 +234,16 @@ export class AsyncOrchestrator {
       engine.assignmentStarted(ticketId, assignmentId)
     })
   }
-  report(identity: CommandIdentity, ticketId: string, assignmentId: string, lease: SessionLease, controlRevision: number, report: WorkerReport) {
+  report(identity: CommandIdentity, ticketId: string, assignmentId: string, lease: SessionLease, controlRevision: number,
+    report: WorkerReport, publish?: (tx: StateTransaction) => Promise<void>) {
     lease = structuredClone(lease); report = structuredClone(report)
     return this.command({ ...identity, name: 'report', ticketId }, { ticketId, assignmentId, lease: leaseIdentity(lease), controlRevision, report }, [{ family: 'ticket', id: ticketId }], async (engine, tx) => {
       await this.writer(tx, ticketId, assignmentId, lease); await requireAgent(tx, ticketId, controlRevision)
       if ((await tx.get<Ticket>('ticket', ticketId))?.value.assignments.at(-1)?.id !== assignmentId) throw new StateConflict('Stale assignment report')
+      await publish?.(tx)
       const result = engine.report(ticketId, report)
+      if (report.question && result.attention?.requesterOnly) engine.reply({ purpose: 'attention', ticketId,
+        question: report.question, text: clarificationRequest(report.question).text, plainText: true })
       await this.options.reported?.(tx, result, report)
       return result
     })
@@ -238,6 +257,67 @@ export class AsyncOrchestrator {
     if (!text.trim() || text.length > 20_000) throw new Error('Invalid task requirement')
     return this.command({ ...identity, name: 'note', ticketId }, { ticketId, text }, [{ family: 'ticket', id: ticketId }],
       async (engine, tx) => { const fence = await control(tx, ticketId); await requireAgent(tx, ticketId, fence.value.revision); return engine.note(ticketId, text) })
+  }
+  intervene(identity: CommandIdentity, ticketId: string, input: TaskIntervention) {
+    return this.command({ ...identity, name: 'intervene', ticketId }, { ticketId, input }, [{ family: 'ticket', id: ticketId }], async (engine, tx, authority) => {
+      const ticket = (await tx.get<Ticket>('ticket', ticketId))?.value
+      const assignment = ticket?.assignments.at(-1), fence = (await control(tx, ticketId)).value
+      if (!ticket || ticket.ended || !assignment || assignment.id !== input.assignment || fence.revision !== input.revision)
+        throw new StateConflict('任务状态已变化，请刷新详情。')
+      const human = fence.mode === 'human' && fence.drained && !fence.operations.length
+      if (input.action === 'complete') {
+        if (!human) throw new StateConflict('请在接管完成后标记完成。')
+        engine.completeTicketManually(ticketId)
+      } else {
+        const waiting = ['waiting', 'blocked', 'failed'].includes(assignment.report?.state ?? '')
+        const needsFinal = input.action === 'continue' && !waiting && await needsFinalWorkerReport(tx, ticket)
+        if (!human && (input.action !== 'continue' || fence.mode !== 'agent' || !(waiting || needsFinal)))
+          throw new StateConflict('请等待接管完成，或在任务等待补充时继续。')
+        const { instruction, material, url } = input
+        if (!(instruction || material || url)) {
+          const nextStep = taskNextStep(ticket, needsFinal)?.kind
+          const codexFallback = input.action === 'continue' && input.useServer && ticket.execution?.target?.kind === 'codex-worker'
+          if (input.action !== 'continue' || !codexFallback && nextStep !== 'continue' && nextStep !== 'retry')
+            throw new StateConflict('请先补充当前任务需要的信息。')
+        }
+        if (input.action === 'continue') {
+          if (!authority.policy().revalidate(ticket.mandate) || authority.policy().paused)
+            throw new StateConflict('任务授权已变化或工作空间已暂停。')
+          await this.assertContinuationStopped(tx, ticket)
+        }
+        if (instruction || material || url) {
+          const count = ticket.inputs.filter(item => item.kind === 'material').length
+          if (count >= 12) throw new StateConflict('该任务已补充 12 次资料。')
+          engine.supplementTicket(ticketId, { kind: 'material', id: hash({ ticketId, identity }), actor: identity.userId,
+            at: new Date(await tx.now()).toISOString(), ...(instruction && { instruction }), ...(material && { material }), ...(url && { url }) })
+        }
+        if (input.action === 'continue') {
+          if (human) await changeControl(tx, ticketId, fence.revision, 'return', identity.userId)
+          await this.continueWithMaterials(engine, tx, ticket, !!input.useServer)
+        }
+      }
+      return { ticketId }
+    })
+  }
+  private async assertContinuationStopped(tx: StateTransaction, ticket: Ticket) {
+    const fence = (await control(tx, ticket.id)).value, sessionId = `worker-${ticket.id}`
+    const lease = await tx.leases.current(sessionId)
+    if (fence.operations.length || lease && lease.until > await tx.now())
+      throw new StateConflict('仍有在途操作，请等当前执行结束。')
+    const owner = (await tx.get<NativeOwner>('grant', `native-task-owner/${ticket.id}`))?.value
+    if (owner && !await nativeStopProved(tx, owner)) throw new StateConflict('尚未核验当前 Worker 的停止回执。')
+    if (ticket.execution?.target?.kind === 'runner' && await hasUnresolvedRunnerRequests(tx, ticket.id))
+      throw new StateConflict('Runner 仍有待核查的操作。')
+  }
+  private async continueWithMaterials(engine: Engine, tx: StateTransaction, ticket: Ticket, useServer: boolean) {
+    const assignment = ticket.assignments.at(-1)!
+    const original = (await tx.get<Trigger>('trigger', ticket.origin.triggerId))?.value
+    const switchToServer = ticket.execution?.target?.kind === 'runner' && (useServer || !requestsRunner(ticket, original))
+      || ticket.execution?.target?.kind === 'codex-worker' && useServer
+    const lane = ticket.execution?.target?.kind === 'codex-worker' ? 'codex-worker' : 'domain'
+    await tx.jobs.cancel(`${lane}.launch`, assignment.id)
+    await tx.jobs.cancel(`${lane}.input`, assignment.id)
+    engine.continueWithMaterials(ticket.id, switchToServer)
   }
   stopTicket(identity: CommandIdentity, ticketId: string, reason?: string) {
     return this.command({ ...identity, name: 'stopTicket', ticketId }, { ticketId, reason }, [{ family: 'ticket', id: ticketId }], engine => engine.stopTicket(ticketId, reason))
@@ -269,8 +349,13 @@ export class AsyncOrchestrator {
       if ((action === 'resume' || action === 'return') && !authority.policy().revalidate(ticket.mandate))
         throw new StateConflict('Task mandate no longer permits resuming')
       const changed = await changeControl(tx, ticketId, expectedRevision, action, identity.userId)
-      if ((action === 'resume' || action === 'return') && !ticket.ended && ticket.assignments.at(-1))
-        _engine.assignmentInterrupted(ticketId, ticket.assignments.at(-1)!.id, 'controlReturned')
+      if ((action === 'resume' || action === 'return') && !ticket.ended && ticket.assignments.at(-1)) {
+        const pendingMaterial = ticket.inputs.some(input => input.kind === 'material' && ticket.undelivered.includes(input.id))
+        if (pendingMaterial) {
+          await this.assertContinuationStopped(tx, ticket)
+          await this.continueWithMaterials(_engine, tx, ticket, false)
+        } else _engine.assignmentInterrupted(ticketId, ticket.assignments.at(-1)!.id, 'controlReturned')
+      }
       return changed
     })
   }

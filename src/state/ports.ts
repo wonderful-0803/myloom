@@ -7,7 +7,11 @@ export const families = ['installation', 'source-event', 'trigger', 'disposition
 export type Family = typeof families[number]
 export interface StateRecord<T> { id: string; revision: number; value: T; at?: string; index?: RecordIndex; deleted?: boolean }
 export interface RecordIndex { relation?: string; active?: boolean; at?: string }
-export interface RecordQuery { after?: string; relation?: string; active?: boolean; limit?: number; recent?: boolean; before?: { at: string; id: string }; includeIndex?: boolean; includeDeleted?: boolean }
+export interface RecordQuery {
+  after?: string; relation?: string; active?: boolean; limit?: number; recent?: boolean
+  before?: { at: string; id: string }; includeIndex?: boolean; includeDeleted?: boolean
+  textFields?: Readonly<Record<string, string>>
+}
 export interface Job<T = unknown> {
   kind: string; key: string; value: T; generation: number; sequence: number; attempts: number; due: number
   /** Held jobs require explicit reconciliation; the consumer never silently retries them. */
@@ -29,7 +33,10 @@ export interface StateTransaction {
   restore<T>(family: Family, id: string, value: T, revision: number, index?: RecordIndex, deleted?: boolean): Promise<void>
   remove(family: Family, id: string, expected: number): Promise<void>
   changes(after: number, limit?: number): Promise<StateChange[]>
+  /** Inputs for a workbench snapshot version, without reading the snapshot records. */
+  workbenchState(): Promise<unknown>
   jobs: {
+    get<T>(kind: string, key: string): Promise<Job<T> | undefined>
     enqueue<T>(kind: string, key: string, value: T, delayMs?: number): Promise<Job<T>>
     claim<T>(owner: string, ttlMs: number, kinds: readonly string[], pool?: JobPool): Promise<JobClaim<T> | undefined>
     renew(claim: JobClaim, ttlMs: number): Promise<JobClaim | undefined>

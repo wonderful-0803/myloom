@@ -3,9 +3,11 @@ import React, { useEffect, useRef, useState } from 'react';
 import type { LoomArtifact, LoomMail, LoomTask } from '../../../../src/app/loom-types';
 import { Markdown } from '../components/Markdown';
 import { controlName, enc, mailName, message, taskState, when } from './api';
-import { useTaskDelivery, useWorkspace, useWorkspaceRequest, type TaskDelivery } from './context';
-import { Delivery } from './Delivery';
+import { useTaskDelivery, useRecordWorkspace, useWorkspaceRequest, type TaskDelivery } from './context';
+import { Delivery, deliveryStatus } from './Delivery';
 import { Progress } from './Progress';
+import { TaskInterventionPanel, TaskMaterialHistory } from './TaskIntervention';
+import { SharedContextGrant } from './SharedContextGrant';
 import { Alert, Facts, Pill, Sheet } from './ui';
 
 type Control = 'pause' | 'resume' | 'takeover' | 'return';
@@ -17,7 +19,7 @@ const deadlineTime = (value: string) => new Intl.DateTimeFormat('zh-CN', {
 }).format(new Date(value)) + '（北京时间）';
 
 export function DeadlineSheet({ task, onClose }: { task: LoomTask; onClose: () => void }) {
-  const { run, locked, originLabel } = useWorkspace();
+  const { run, locked, originLabel } = useRecordWorkspace();
   const request = useWorkspaceRequest();
   const [date, setDate] = useState('');
   const deadline = task.deadline!;
@@ -48,12 +50,12 @@ export function DeadlineSheet({ task, onClose }: { task: LoomTask; onClose: () =
 }
 
 function TaskDeliveryBlock({ task, version }: { task: LoomTask; version?: number }) {
-  const { data, locked, refresh } = useWorkspace();
+  const { data, locked, refresh } = useRecordWorkspace();
   const requestApi = useWorkspaceRequest();
   const shared = data.workspace?.mode === 'group';
-  const [delivery, setDelivery] = useTaskDelivery(shared ? undefined : task.id);
+  const [delivery, setDelivery] = useTaskDelivery(task.id);
   if (shared) return <section className="lv-block"><h3>交付方式</h3><p>报告定稿自动回到本群原线程。</p>
-    <ul className="lv-receipts">{data.resultDeliveries.filter(receipt => receipt.ticketId === task.id).map(receipt => <li key={receipt.id}>v{receipt.version} · {receipt.status} · {receipt.destination}</li>)}</ul></section>;
+    <ul className="lv-receipts">{delivery?.receipts.map(receipt => <li key={receipt.id}>v{receipt.version} · {deliveryStatus(receipt.status)} · {receipt.destination}</li>)}</ul></section>;
   if (!delivery) return null;
   const update = async (path: string, method: string, body: unknown, done: (next: TaskDelivery) => void) => {
     const next = await requestApi<TaskDelivery>(path, method, body);
@@ -67,41 +69,74 @@ function TaskDeliveryBlock({ task, version }: { task: LoomTask; version?: number
   </section>;
 }
 
-/** Task drawer: state and controls first, then live progress, then the report and its delivery. */
+/** Waiting tasks lead with the next action; active work shows its live progress. */
 export function TaskSheet({ task, onClose }: { task: LoomTask; onClose: () => void }) {
-  const { data, locked, run, openDoc, originLabel } = useWorkspace();
+  const { data, locked, run, openDoc, originLabel } = useRecordWorkspace();
   const requestApi = useWorkspaceRequest();
+  const [showDetails, setShowDetails] = useState(false);
   const state = taskState(task, data.paused);
-  const report = data.artifacts.find(a => a.subject === task.id);
+  const report = data.artifacts?.find(a => a.subject === task.id);
+  const mode = task.control.mode;
+  const readyToIntervene = !!task.intervention && (mode === 'human' && !task.control.pending ||
+    mode === 'agent' && task.intervention.waiting && !task.intervention.recoveryRequired);
+  const focused = task.status !== 'ended' && (readyToIntervene || task.status === 'blocked' || mode !== 'agent');
   const control = (action: Control) => run(async () => {
     await requestApi(`/tasks/${enc(task.id)}/control`, 'POST', { action, revision: task.control.revision });
     return '操作已记录，请以当前控制状态为准。';
   });
-  const buttons: [Control, string, boolean][] = task.control.mode === 'agent' ? [['pause', '暂停', false], ['takeover', '接管', false]]
-    : task.control.mode === 'paused' ? [['resume', '继续', true]] : task.control.mode === 'human' ? [['return', '交还助手', true]] : [];
-  return <Sheet title={task.title} eyebrow={<>{originLabel && <span className="lv-origin">{originLabel}</span>} <Pill tone={state.tone}>{state.label}</Pill></>} onClose={onClose}
-    actions={<>
-      {buttons.map(([action, label, primary]) => <button key={action} type="button" className={'lv-btn' + (primary ? ' is-primary' : '')} disabled={locked} onClick={() => void control(action)}>{label}</button>)}
-      {task.status === 'blocked' && data.workspace?.scopeFixed && data.workspace.canManage && <button type="button" className="lv-btn" disabled={locked}
-        onClick={() => void run(async () => { await requestApi(`/tasks/${enc(task.id)}/recovery`, 'POST', {}); return '已检查恢复条件；请查看执行进展。'; })}>检查恢复</button>}
-      <span className="lv-grow" />
-      {report && <button type="button" className="lv-btn" onClick={() => openDoc(task.id)}>打开报告</button>}
-    </>}>
+  const controls = mode === 'agent' && task.status !== 'ended' && <>
+    <button type="button" className="lv-btn" disabled={locked} onClick={() => void control('pause')}>暂停</button>
+    <button type="button" className="lv-btn" disabled={locked} onClick={() => void control('takeover')}>接管</button>
+  </>;
+  const recovery = task.status === 'blocked' && data.workspace?.scopeFixed && data.workspace.canManage &&
+    <button type="button" className={'lv-btn' + (!readyToIntervene ? ' is-primary' : '')} disabled={locked}
+      onClick={() => void run(async () => {
+        await requestApi(`/tasks/${enc(task.id)}/recovery`, 'POST', {});
+        return '已检查恢复状态。';
+      })}>{mode === 'taking_over' ? '核查移交状态' : '检查是否可以恢复'}</button>;
+  const openReport = report && <button type="button" className="lv-btn" onClick={() => openDoc(task.id)}>打开报告</button>;
+  const records = <>
     {task.specialist && <AssignedWorker worker={task.specialist} />}
     {task.description && task.description !== task.title && <p className="lv-lede">{task.description}</p>}
-    <Facts items={[['控制', controlName[task.control.mode]], ['在途操作', task.control.pending], ['创建', when(task.createdAt)], ['更新', when(task.updatedAt)]]} />
+    <Facts items={[['控制', controlName[mode]], ['在途操作', task.control.pending], ['创建', when(task.createdAt)], ['更新', when(task.updatedAt)]]} />
     {task.deadline?.scheduledAt ? <p className="lv-fine">计划开工 {deadlineTime(task.deadline.scheduledAt)}</p>
       : task.deadline?.dueAt && <p className="lv-fine">原确认交付时间 {deadlineTime(task.deadline.dueAt)}</p>}
-    <p className="lv-fine">暂停和接管只作用于这个任务。接管完成后可以编辑已保存的报告，交还后助手从现有成果继续。</p>
+    <SharedContextGrant task={task} />
     <section className="lv-block"><h3>执行进展</h3><Progress task={task} /></section>
-    {task.summary && <section className="lv-block"><h3>最近报告</h3><p className="lv-quote">{task.summary}</p></section>}
-    <TaskDeliveryBlock task={task} version={task.completed ? report?.version : undefined} />
+    {task.summary && <section className="lv-block"><h3>最近报告</h3>
+      <article className="lv-doc"><Markdown content={task.summary} /></article>
+    </section>}
+    <TaskMaterialHistory key={task.id} task={task} />
+    <TaskDeliveryBlock key={'delivery:' + task.id} task={task} version={task.completed ? report?.version : undefined} />
+  </>;
+  return <Sheet title={task.title} eyebrow={<>{originLabel && <span className="lv-origin">{originLabel}</span>} <Pill tone={state.tone}>{state.label}</Pill></>} onClose={onClose}
+    actions={focused ? undefined : <>{controls}<span className="lv-grow" />{openReport}</>}>
+    {focused ? <>
+      {readyToIntervene ? <TaskInterventionPanel key={task.id + '/' + task.intervention?.assignment} task={task} savedReport={!!report} onReturn={() => void control('return')} />
+        : <section className="lv-task-intervention" aria-label="下一步">
+          <h3>{mode === 'agent' ? '等待恢复' : controlName[mode]}</h3>
+          {mode === 'taking_over' || mode === 'pausing' ? <p className="lv-task-hint">等正在执行的操作结束后，就可以继续处理。</p>
+            : mode === 'agent' && <p className="lv-task-hint">{recovery ? '请先检查这项任务能否恢复。' : '任务暂时无法继续，请联系工作空间管理员。'}</p>}
+          <div className="lv-actions">
+            {mode === 'paused' && <button type="button" className="lv-btn is-primary" disabled={locked} onClick={() => void control('resume')}>继续任务</button>}
+            {mode === 'human' && <button type="button" className="lv-btn is-primary" disabled={locked} onClick={() => void control('return')}>交回 Friday</button>}
+            {recovery}
+          </div>
+        </section>}
+      <details className="lv-task-details" onToggle={event => setShowDetails(event.currentTarget.open)}>
+        <summary>任务详情</summary>
+        {showDetails && <div className="lv-task-records">
+          {records}
+          <div className="lv-actions">{controls}{readyToIntervene && recovery}{openReport}</div>
+        </div>}
+      </details>
+    </> : records}
   </Sheet>;
 }
 
 /** Document drawer for a task report or quiet draft: read, edit as a new version, export, confirm, mail. */
 export function DocSheet({ subject, version, onClose, onMail }: { subject: string; version?: number; onClose: () => void; onMail: (result: MailResult) => void }) {
-  const { data, locked, run, openDoc, originLabel } = useWorkspace();
+  const { data, locked, run, openDoc, originLabel } = useRecordWorkspace();
   const requestApi = useWorkspaceRequest();
   const [doc, setDoc] = useState<Doc | null>(null), [error, setError] = useState('');
   const [draft, setDraft] = useState<string | null>(null), [file, setFile] = useState('');
@@ -115,8 +150,8 @@ export function DocSheet({ subject, version, onClose, onMail }: { subject: strin
   };
   useEffect(() => { setDoc(null); setDraft(null); void load(version); return () => { request.current++; }; }, [subject, version]);
 
-  const latest = data.artifacts.find(a => a.subject === subject);
-  const task = data.tasks.find(t => t.id === subject);
+  const latest = data.artifacts?.find(a => a.subject === subject);
+  const task = data.tasks?.find(t => t.id === subject);
   if (error) return <Sheet title="无法打开" onClose={onClose}><Alert tone="error">{error}</Alert></Sheet>;
   if (!doc) return <Sheet title="正在打开…" onClose={onClose}><p className="lv-muted">正在读取正文与版本记录…</p></Sheet>;
 
@@ -147,7 +182,7 @@ export function DocSheet({ subject, version, onClose, onMail }: { subject: strin
     return '完整报告已登记为新版本，可按交付方式立即投递。';
   });
 
-  return <Sheet title={a.title} eyebrow={`${originLabel ? originLabel + ' · ' : ''}${a.kind === 'draft' ? '静默草稿' : '任务报告'} · v${a.version} · ${author}`} onClose={onClose}
+  return <Sheet className="lv-library-sheet" title={a.title} eyebrow={[originLabel, `v${a.version}`, a.hash && `#${a.hash.slice(0, 8)}`, author].filter(Boolean).join(' · ')} onClose={onClose}
     actions={draft !== null ? <>
       <button type="button" className="lv-btn" onClick={() => setDraft(null)}>取消编辑</button>
       <span className="lv-grow" />
@@ -189,7 +224,7 @@ export function DocSheet({ subject, version, onClose, onMail }: { subject: strin
 
 /** Mail goes out only after the person confirms this exact preview. */
 export function MailSheet({ result, onChange, onClose }: { result: MailResult; onChange: (result: MailResult) => void; onClose: () => void }) {
-  const { locked, run } = useWorkspace();
+  const { locked, run } = useRecordWorkspace();
   const requestApi = useWorkspaceRequest();
   const p = result.proposal;
   const act = (action: 'confirm' | 'cancel' | 'status') => run(async () => { if (p) onChange(await requestApi<MailResult>(`/mail/${enc(p.token)}`, 'POST', { action })); });

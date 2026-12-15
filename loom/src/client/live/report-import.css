@@ -1,0 +1,100 @@
+.lv-scrim.is-dialog:has(> .lv-report-import) { align-items: flex-start; padding-block-start: min(12dvh, 92px); }
+.lv-sheet.is-dialog.lv-report-import {
+  width: min(540px, 100%);
+  max-height: calc(100dvh - min(12dvh, 92px) - 16px);
+  border-radius: 16px;
+  overflow: hidden;
+  background: var(--lv-card);
+}
+.lv-report-import .lv-sheet-head { align-items: center; padding: 14px 22px 10px; border: 0; }
+.lv-report-import .lv-sheet-head h2 { margin: 0; font-size: 17px; font-weight: 650; }
+.lv-report-import .lv-sheet-body { min-height: 0; padding: 0 22px 20px; }
+.lv-report-import .lv-icon-btn { border: 0; border-radius: 8px; color: var(--lv-muted); }
+.lv-report-import .lv-icon-btn:hover:not(:disabled) { background: var(--lv-raise); }
+.lv-import-form { display: grid; gap: 16px; }
+.lv-import-seg { display: inline-flex; gap: 2px; padding: 2px; border-radius: 8px; background: var(--lv-raise); }
+.lv-import-seg.lv-import-sources { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 3px; }
+.lv-report-import .lv-import-seg button {
+  min-height: 25px; padding: 2px 12px; border: 1px solid transparent; border-radius: 7px; background: transparent;
+  color: var(--lv-soft); font-size: 13px; white-space: nowrap; cursor: pointer;
+}
+.lv-report-import .lv-import-sources button { min-height: 30px; }
+.lv-import-seg button[aria-pressed="true"] {
+  background: var(--lv-card); color: var(--lv-fg); border-color: var(--lv-line);
+  box-shadow: 0 1px 2px rgb(0 0 0 / .06); font-weight: 650;
+}
+.lv-report-import button:disabled { cursor: default; }
+.lv-import-file {
+  display: flex; align-items: stretch; min-width: 0;
+  border: 1px dashed var(--lv-line-strong); border-radius: 12px; background: var(--lv-raise);
+  transition: border-color .15s, background-color .15s;
+}
+.lv-import-file.is-picked { align-items: center; border-style: solid; background: var(--lv-card); }
+.lv-import-file.is-dragging, .lv-import-file:not(.is-picked):has(.lv-import-pick:hover:not(:disabled)) {
+  border-color: var(--lv-accent); background: var(--lv-wash);
+}
+.lv-import-pick {
+  display: flex; flex: 1; flex-direction: column; justify-content: center; align-items: center; gap: 6px;
+  min-width: 0; min-height: 174px; padding: 22px 16px; border: 0; border-radius: 11px;
+  background: transparent; text-align: center; cursor: pointer;
+}
+.lv-import-pick:focus-visible { outline-offset: -3px; }
+.lv-import-pick strong { font-size: 14px; font-weight: 650; }
+.lv-import-pick small, .lv-import-cloud > p, .lv-import-row small, .lv-import-agent { color: var(--lv-muted); font-size: 12px; }
+.lv-import-upload, .lv-import-extension {
+  display: grid; flex: none; place-items: center; width: 38px; height: 38px;
+  border-radius: 10px; background: var(--lv-card); color: var(--lv-accent-text);
+}
+.lv-import-upload { margin-bottom: 2px; box-shadow: 0 1px 3px rgb(0 0 0 / .08); }
+.lv-import-extension { width: 36px; height: 36px; background: var(--lv-wash); font: 650 11px var(--lv-mono); }
+.lv-import-file.is-picked .lv-import-pick { flex-direction: row; justify-content: flex-start; gap: 12px; min-height: 62px; padding: 10px 12px; text-align: start; }
+.lv-import-file-meta { min-width: 0; }
+.lv-import-file-meta > * { display: block; }
+.lv-import-file-meta strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lv-import-clear { margin-inline-end: 8px; }
+.lv-import-cloud { display: grid; gap: 7px; }
+.lv-import-url { position: relative; }
+.lv-import-url > svg, .lv-import-url .lv-pill { position: absolute; top: 50%; transform: translateY(-50%); pointer-events: none; }
+.lv-import-url > svg { inset-inline-start: 12px; color: var(--lv-muted); }
+.lv-import-url .lv-pill { inset-inline-end: 10px; }
+.lv-report-import .lv-import-url input { width: 100%; min-height: 42px; padding-inline: 36px 12px; border-radius: 9px; }
+.lv-report-import .lv-import-url:has(.lv-pill) input { padding-inline-end: 78px; }
+.lv-import-options { border: 1px solid var(--lv-line); border-radius: 12px; background: var(--lv-raise); }
+.lv-import-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  min-height: 50px; padding: 10px 14px; font-size: 13px;
+}
+.lv-import-row + .lv-import-row { border-top: 1px solid var(--lv-line); }
+.lv-import-row small { display: block; margin-top: 2px; }
+.lv-import-select { position: relative; width: min(183px, 55%); }
+.lv-import-select > svg {
+  position: absolute; top: 50%; inset-inline-end: 8px; transform: translateY(-50%); color: var(--lv-muted); pointer-events: none;
+}
+.lv-report-import .lv-import-row select, .lv-report-import .lv-import-row input[type="date"] {
+  min-height: 30px; max-width: 100%; padding: 4px 9px; border: 1px solid var(--lv-line);
+  border-radius: 8px; background: var(--lv-card); color: var(--lv-fg); font-size: 13px;
+}
+.lv-report-import .lv-import-row select {
+  width: 100%; padding-inline-end: 26px; appearance: none; cursor: pointer; text-overflow: ellipsis;
+}
+.lv-import-row .lv-switch:not(.is-on) { background: var(--lv-sunk); }
+.lv-report-import .lv-sheet-foot {
+  justify-content: space-between; gap: 8px 12px; padding: 13px 22px;
+  padding-bottom: max(13px, env(safe-area-inset-bottom, 0px)); background: var(--lv-raise);
+}
+.lv-import-agent, .lv-import-actions { display: flex; align-items: center; gap: 8px; }
+.lv-import-agent img { flex: none; border-radius: 50%; }
+.lv-import-actions { margin-inline-start: auto; }
+.lv-report-import .lv-import-actions .lv-btn { min-height: 34px; padding: 4px 12px; border-radius: 8px; font-size: 13px; }
+.lv-report-import .lv-import-actions .lv-import-cancel { border-color: transparent; background: transparent; }
+.lv-import-actions .lv-import-cancel:hover:not(:disabled) { background: var(--lv-sunk); }
+
+@media (max-width: 540px) {
+  .lv-report-import .lv-sheet-head, .lv-report-import .lv-sheet-body, .lv-report-import .lv-sheet-foot { padding-inline: 16px; }
+  .lv-import-pick { min-height: 150px; }
+  .lv-report-import .lv-import-seg button, .lv-report-import .lv-import-row select, .lv-report-import .lv-import-row input[type="date"] { min-height: 36px; }
+  .lv-report-import .lv-import-actions .lv-btn, .lv-report-import .lv-icon-btn { min-height: 44px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .lv-import-file { transition: none; }
+}

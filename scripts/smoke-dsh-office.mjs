@@ -66,6 +66,7 @@ const wire = createServer(async (req, res) => {
       assert.ok(!names.includes('loom_review_copy'), 'Router must not inherit the writing plugin')
       const summaryRule = envelope.rules.find(rule => /summary|summar|总结|纪要/.test(JSON.stringify(rule))) ?? envelope.rules[0]
       reply(res, 'orchestrator_eval_decide', { decision: 'accept', title: 'Synthetic B5 daily summary', scope: 'Only supplied R1/R2 records; preserve their identifiers.', worktree_name: 'synthetic-daily',
+        work_signal: { kind: 'request', subject: 'Synthetic daily summary', evidence: [{ id: envelope.candidate.triggers.at(-1).id, quote: envelope.candidate.triggers.at(-1).text.slice(0, 400) }] },
         rule_assessments: envelope.rules.map(rule => ({ rule_id: rule.id, matched: rule.id === summaryRule.id, reason: 'Synthetic summary request' })),
         direction: { implementation_requested: true, target_basis: 'specified', requires_design_decision: false, evidence: 'Explicit request to summarize supplied fictional records' },
         intent_evidence: 'Summarize only these fictional R1/R2 records.', reason: 'Known source, task and deliverable' }); return

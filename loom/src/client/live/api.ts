@@ -1,27 +1,33 @@
 import { requestId as newRequestId } from './request-id';
 /** Workspace API client and shared labels for the live Loom page. Paths and payloads match src/app/loom.ts. */
-import type { LoomTask } from '../../../../src/app/loom-types';
+import type { LoomTask, LoomTaskRow } from '../../../../src/app/loom-types';
 
 const base = '/orchestrator/api/loom';
 const companyServer = () => document.querySelector('meta[name="loom-product-server"]') !== null;
+const loginPath = () => location.search === '?team-projects=1' ? '/auth/login?team-projects=1' : '/auth/login';
 let login: Promise<{ csrf: string }> | undefined;
 async function csrf(): Promise<string> {
   login ??= fetch('/auth/session', { credentials: 'same-origin', cache: 'no-store' }).then(async response => {
-    if (!response.ok) { login = undefined; if (response.status === 401) location.assign('/auth/login'); throw new Error('请登录飞书并确认当前授权。'); }
+    if (!response.ok) { login = undefined; if (response.status === 401) location.assign(loginPath()); throw new Error('请登录飞书并确认当前授权。'); }
     return response.json() as Promise<{ csrf: string }>;
   });
   return (await login).csrf;
 }
 
-export type Request = <T>(path: string, method?: string, body?: unknown, signal?: AbortSignal) => Promise<T>;
+type RequestOptions = { idempotencyKey?: string };
+export type Request = <T>(path: string, method?: string, body?: unknown, signal?: AbortSignal, options?: RequestOptions) => Promise<T>;
 
 export type ApiScope = { installation: 'shared' | 'mine'; workspace?: string };
-export function scopedApi(scope: ApiScope): Request {
-  return (path, method, body, signal) => request(path, method, body, signal, scope);
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number) { super(message); }
 }
-export const api: Request = (path, method, body, signal) => request(path, method, body, signal);
+export const permissionExpired = (error: unknown) => error instanceof ApiError && (error.status === 401 || error.status === 403);
+export function scopedApi(scope: ApiScope): Request {
+  return (path, method, body, signal, options) => request(path, method, body, signal, scope, options);
+}
+export const api: Request = (path, method, body, signal, options) => request(path, method, body, signal, undefined, options);
 
-async function request<T>(path = '', method = 'GET', body?: unknown, signal?: AbortSignal, scope?: ApiScope): Promise<T> {
+async function request<T>(path = '', method = 'GET', body?: unknown, signal?: AbortSignal, scope?: ApiScope, options?: RequestOptions): Promise<T> {
   const writes = !['GET', 'HEAD'].includes(method), server = companyServer();
   const url = new URL(base + path, location.origin);
   if (server) {
@@ -40,15 +46,31 @@ async function request<T>(path = '', method = 'GET', body?: unknown, signal?: Ab
   const response = await fetch(url.pathname + url.search, {
     method, signal, credentials: 'same-origin',
     headers: { 'x-orchestrator-request': '1', ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
-      ...(server && writes ? { 'x-loom-csrf': await csrf(), 'idempotency-key': newRequestId() } : {}) },
+      ...(server && writes ? { 'x-loom-csrf': await csrf(), 'idempotency-key': options?.idempotencyKey ?? newRequestId() } : {}) },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
   const data = await response.json();
-  if (!response.ok) { if (server && response.status === 401 && data.login === '/auth/login') { login = undefined; location.assign('/auth/login'); } throw new Error(data.error || '请求未完成，请刷新后重试。'); }
+  if (!response.ok) { if (server && response.status === 401 && data.login === '/auth/login') { login = undefined; location.assign(loginPath()); } throw new ApiError(data.error || '请求未完成，请刷新后重试。', response.status); }
   return data as T;
 }
 
 export const enc = encodeURIComponent;
+export function openFeishuAuthorization(url: string) {
+  const destination = new URL(url);
+  if (destination.origin !== 'https://accounts.feishu.cn' || destination.pathname !== '/open-apis/authen/v1/authorize' ||
+    destination.username || destination.password)
+    throw new Error('飞书授权地址不可用。');
+  location.assign(destination.href);
+}
+
+export function encodeFile(file: File) {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('无法读取所选文件，请重新选择。'));
+    reader.onload = () => resolve(String(reader.result).split(',')[1]!);
+    reader.readAsDataURL(file);
+  });
+}
 
 export const controlName: Record<LoomTask['control']['mode'], string> = {
   agent: '助手执行', pausing: '正在暂停', paused: '已暂停', taking_over: '正在移交', human: '本人已接管',
@@ -67,21 +89,24 @@ export const decisionName: Record<string, string> = { accept: '已接单', ignor
 export type Tone = 'run' | 'wait' | 'attn' | 'done' | 'off';
 
 /** One label per task, in the order a person cares about: control first, then outcome, then execution. */
-export function taskState(task: LoomTask, paused: boolean): { label: string; tone: Tone } {
+export function taskState(task: LoomTaskRow, paused: boolean): { label: string; tone: Tone } {
+  if (task.intervention?.manualCompletion) return { label: '已手动完成', tone: 'done' };
   if (task.awaitingDeadline) return { label: '待确认时间', tone: 'attn' };
   if (task.deadlinePending) return { label: '待定时执行', tone: 'wait' };
   if (task.control.mode !== 'agent') return { label: controlName[task.control.mode], tone: task.control.mode === 'human' ? 'attn' : 'wait' };
+  if (task.intervention?.waiting) return { label: '待处理', tone: 'attn' };
   if (task.completed) return { label: '已完成', tone: 'done' };
   if (task.status === 'blocked') return { label: '需要处理', tone: 'attn' };
   if (task.status === 'ended') return { label: '已结束', tone: 'off' };
   if (paused && !task.summaryRun) return { label: '等待后台恢复', tone: 'wait' };
-  if (task.executionState === 'queued') return { label: '等待 Worker', tone: 'wait' };
-  if (task.executionState === 'waiting') return { label: '等待补充', tone: 'wait' };
+  const personalAgent = task.intervention?.codexWorker || task.specialist?.id === 'codex-worker';
+  if (task.executionState === 'queued') return { label: personalAgent ? '等待' + (task.specialist?.label ?? '个人 Agent') : '等待 Worker', tone: 'wait' };
+  if (task.executionState === 'waiting') return { label: personalAgent ? '等待本机停止确认' : '等待补充', tone: 'wait' };
   return { label: '执行中', tone: 'run' };
 }
 
-export function needsYou(task: LoomTask) {
-  return task.awaitingDeadline === true || task.status === 'blocked' || task.control.mode === 'human' || task.control.mode === 'taking_over';
+export function needsYou(task: LoomTaskRow) {
+  return !task.intervention?.manualCompletion && (task.awaitingDeadline === true || task.intervention?.waiting || task.status === 'blocked' || task.control.mode === 'human' || task.control.mode === 'taking_over');
 }
 
 export function when(at: number | string, full = true) {

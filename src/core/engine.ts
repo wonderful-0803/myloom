@@ -1,7 +1,7 @@
 /** The domain Engine: the single entry point of the core, and the role interfaces its callers receive. */
 import { UserError } from './errors.ts'
 import { isoTime, liveTicket, pendingEvaluationDue } from './model.ts'
-import type { ChannelRef, Decision, PolicyEffect, ThreadRef, Ticket, Trigger } from './model.ts'
+import type { ChannelRef, Decision, PolicyEffect, TaskMaterialInput, ThreadRef, Ticket, Trigger } from './model.ts'
 import type { Candidate, Repositories } from './ports.ts'
 import type { EngineOptions } from './part.ts'
 import { Assignments, type WorkerReport } from './assignments.ts'
@@ -175,6 +175,9 @@ export class Engine {
    * @throws UserError when the ticket is unknown.
    */
   stopTicket(ticketId: string, reason?: string): Ticket { return this.repo.atomic(() => this.tickets.stop(ticketId, reason)) }
+  completeTicketManually(ticketId: string): void { this.repo.atomic(() => this.tickets.end(ticketId, 'human', 'completed', undefined, '由任务授权成员手动完成')) }
+  supplementTicket(ticketId: string, input: TaskMaterialInput): void { this.repo.atomic(() => this.tickets.supplement(ticketId, input)) }
+  continueWithMaterials(ticketId: string, useServer: boolean): void { this.repo.atomic(() => this.tickets.continueWithMaterials(ticketId, useServer)) }
   /**
    * A person retries a ticket whose worker reported failed or blocked (or whose input delivery failed): the stalled
    * Assignment ends and a new one starts under the same Mandate.

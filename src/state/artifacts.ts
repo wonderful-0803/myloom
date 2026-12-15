@@ -46,6 +46,11 @@ export class DurableArtifacts {
   private readonly options: ArtifactOptions
   constructor(options: ArtifactOptions) { this.options = { ...options, scope: validateScope(options.scope) } }
   async publish(identity: CommandIdentity, input: ArtifactPublish): Promise<ArtifactManifest> {
+    return this.withPublication(identity, input, commit => this.options.store.transaction(this.options.scope, commit))
+  }
+  /** Reserves and writes bytes, then supplies a transaction-scoped version commit to the caller. */
+  async withPublication<T>(identity: CommandIdentity, input: ArtifactPublish,
+    apply: (commit: (tx: StateTransaction) => Promise<ArtifactManifest>) => Promise<T>): Promise<T> {
     input = structuredClone(input)
     if (!identity.id.trim() || !identity.userId.trim() || !input.body.trim() || input.body.length > 100_000
       || !Number.isSafeInteger(input.expectedVersion) || input.expectedVersion < 0 || !['agent', 'human'].includes(input.author)) throw new Error('Invalid artifact publication')
@@ -82,11 +87,14 @@ export class DurableArtifacts {
       }
       return undefined
     })
-    if (replay) return replay
+    if (replay) return apply(async tx => {
+      await this.options.authorize(tx, identity.userId, input.subject, 'read', replay)
+      return replay
+    })
     try {
       await blobs.put(scope, body)
       if (input.document) await blobs.put(scope, input.document.bytes)
-      return await store.transaction(scope, async tx => {
+      return await apply(async tx => {
         await this.options.authorize(tx, identity.userId, input.subject, 'publish')
         const previousCommand = await tx.get<{ parameters: string; manifest: ArtifactManifest }>('command', commandId)
         if (previousCommand) {

@@ -14,6 +14,22 @@ import type { ProductAccess } from './access.ts'
 import { hash } from './hash.ts'
 
 const exec = promisify(execFile)
+
+/** Feishu confirmed that the calling bot is outside the target group. */
+export class FeishuBotOutsideChat extends Error {
+  constructor() { super('The Feishu bot is outside the target chat') }
+}
+
+const outsideChat = z.object({ ok: z.literal(false), identity: z.literal('bot'), error: z.object({ type: z.literal('api'), code: z.literal(232011) }) })
+function botOutsideChat(error: unknown) {
+  if (!(error instanceof Error) || !('stderr' in error) || typeof error.stderr !== 'string') return false
+  // The CLI can print a diagnostic line before the JSON error receipt.
+  const start = error.stderr.search(/^\{/m), end = error.stderr.lastIndexOf('}')
+  if (start < 0 || end < start) return false
+  try { return outsideChat.safeParse(JSON.parse(error.stderr.slice(start, end + 1))).success }
+  catch { return false }
+}
+
 /** Uses an independently verified strict-bot executable; no user profile fallback or automatic permission escalation. */
 export class CliFeishuWire implements FeishuWire {
   constructor(private bot: FeishuBot, private environment: NodeJS.ProcessEnv = process.env) {}
@@ -25,7 +41,10 @@ export class CliFeishuWire implements FeishuWire {
       const result = await exec(program!, argv, { signal, cwd, timeout: 60_000, maxBuffer: 4_000_000, windowsHide: true,
         env: { ...this.environment, LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1', LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' } })
       stdout = result.stdout
-    } catch { throw new Error('Feishu CLI request failed; check the service connection and scopes') }
+    } catch (error) {
+      if (botOutsideChat(error)) throw new FeishuBotOutsideChat()
+      throw new Error('Feishu CLI request failed; check the service connection and scopes')
+    }
     return stdout
   }
   async verify(signal: AbortSignal): Promise<void> {
@@ -111,7 +130,7 @@ export function feishuDelivery(access: ProductAccess, wire: FeishuWire): Deliver
       if (!ticket.channels.some(channel => hash(channel) === hash(intent.message.channel))) throw new Error('Delivery channel is outside the task mandate')
     },
     send: async message => {
-      const result = await wire.lark<unknown>(['im', '+messages-reply', '--message-id', message.channel.address.messageId!, '--markdown', message.text,
+      const result = await wire.lark<unknown>(['im', '+messages-reply', '--message-id', message.channel.address.messageId!, message.plainText ? '--text' : '--markdown', message.text,
         ...message.channel.address.direct === 'true' ? [] : ['--reply-in-thread'], '--idempotency-key', message.id], AbortSignal.timeout(60_000))
       const receipt = z.object({ message_id: z.string().min(1) }).safeParse(result)
       if (!receipt.success) throw new Error('Feishu message receipt is missing')

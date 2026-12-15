@@ -6,6 +6,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { commandEnvironment, dataHome, setupArguments, platformLabel } = require('../platform.cjs')
 const { APP_FILES, stageApp } = require('../scripts/package-files.cjs')
+const { personalAgentConfig } = require('../scripts/package-personal-agent.cjs')
 const { buildMacIcons, buildWindowsIcon } = require('../scripts/icon.cjs')
 const roots = []
 function temporary() { const root = fs.mkdtempSync(path.join(os.tmpdir(), 'loom-package-')); roots.push(root); return root }
@@ -45,6 +46,17 @@ test('portable application stages only pinned runtime dependencies and excludes 
     fs.symlinkSync(privateDirectory, path.join(source, APP_FILES[0]), 'junction')
   } else fs.symlinkSync(path.join(source, '.credentials.yaml'), path.join(source, APP_FILES[0]))
   assert.throws(() => stageApp(path.join(root, 'other-app'), source), /regular file/)
+})
+
+test('company connector packaging requires a fixed HTTPS workbench and rejects private TLS keys', () => {
+  assert.equal(personalAgentConfig({}), undefined)
+  assert.throws(() => personalAgentConfig({ LOOM_DESKTOP_WORKBENCH_ORIGIN: 'http://127.0.0.1:3084' }), /HTTPS/)
+  assert.throws(() => personalAgentConfig({ LOOM_DESKTOP_WORKBENCH_ORIGIN: 'https://person:password@workbench.invalid' }), /HTTPS/)
+  const environment = { LOOM_DESKTOP_WORKBENCH_ORIGIN: 'https://workbench.invalid:3443' }
+  assert.deepEqual(personalAgentConfig(environment), { origin: environment.LOOM_DESKTOP_WORKBENCH_ORIGIN })
+  const key = path.join(temporary(), 'private.pem')
+  fs.writeFileSync(key, '-----BEGIN PRIVATE KEY-----\nsynthetic must stay local\n-----END PRIVATE KEY-----\n')
+  assert.throws(() => personalAgentConfig({ ...environment, LOOM_DESKTOP_WORKBENCH_CA_FILE: key }), /PEM/)
 })
 
 test('Windows uses local application data, a real ICO and Windows setup arguments', () => {

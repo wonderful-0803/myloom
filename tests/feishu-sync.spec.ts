@@ -92,6 +92,47 @@ it('does not advance on a bad read-back and resolves the already committed batch
   expect((await view(a.sync,p.id)).sessions).toHaveLength(1)
 })
 
+it('reads and extends a Feishu session rebuilt from more than 200 messages', async () => {
+  let total = 201
+  const capture: ReadCodex = async (_signal, run) => run({ call: async (method, params) => {
+    const thread = { id: sessionA, name: '历史讨论', cwd: '/a', source: 'cli' }
+    if (method === 'thread/list') return { data: [thread], nextCursor: null }
+    if (method === 'thread/read') return { thread }
+    const end = params.cursor ? Number(params.cursor) : total
+    const start = Math.max(0, end - 50)
+    return {
+      data: Array.from({ length: end - start }, (_, offset) => {
+        const index = end - offset
+        return { item: { id: `m${index}`, type: 'userMessage', content: [{ type: 'text', text: `讨论正文 ${index}` }] }, turnId: 't1', startedAtMs: index }
+      }),
+      nextCursor: start ? String(start) : null,
+    }
+  } })
+  const { sync } = local('history', capture)
+  await connect(sync, 'A')
+  const project = await call(sync, 'POST', ['projects'], { name: '历史项目' }) as Project
+  await grant(sync, project.id, '/a')
+  await sync.connector.run(owner)
+  expect((await view(sync, project.id)).sessions[0].messages).toBe(150)
+  await sync.connector.run(owner)
+  expect((await view(sync, project.id)).sessions[0].messages).toBe(201)
+
+  const second = local('readback', reader('/b', sessionB, 'B')).sync
+  await connect(second, 'B')
+  const { sessions: [{ device }] } = await view(second, project.id)
+  const historyPath = ['projects', project.id, 'sessions', device, sessionA]
+  const history = await call(second, 'GET', historyPath)
+  expect(history.messages.map((message: { id: string }) => message.id)).toEqual(
+    Array.from({ length: 201 }, (_, offset) => `m${offset + 1}`),
+  )
+  await call(second, 'PUT', ['projects', project.id, 'ai'], { enabled: true, consent: true })
+  expect((await context(second, project.id)).text).toContain('讨论正文 201')
+
+  total = 202
+  await sync.connector.run(owner)
+  expect((await call(second, 'GET', historyPath)).messages.at(-1)).toMatchObject({ id: 'm202' })
+})
+
 it('rechecks device revocation and refuses another Feishu account before transferring data',async()=>{
   const a=local('a',reader('/a',sessionA,'A')),b=local('b',reader('/b',sessionB,'B'))
   await connect(a.sync,'A');await connect(b.sync,'B')

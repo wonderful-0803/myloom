@@ -3,8 +3,9 @@ import { bundledSkills, promptFile } from './skill-files.ts'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 export { textPage } from './cards.ts'
 
+export const fridayReplyStyle = promptFile('friday-replies')
 /** Built-in host-delivery and tool-usage rules shared by all Sessions; a team may override them (`builtInParts`). */
-export const sharedPrompt = promptFile('shared')
+export const sharedPrompt = `${promptFile('shared')}\n\n${fridayReplyStyle}`
 export const masterPrompt = promptFile('orchestrator')
 export const workerPrompt = promptFile('worker')
 /** Built-in policy sections referenced by role prompts; a team may override them. */

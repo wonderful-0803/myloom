@@ -15,7 +15,7 @@ function fixture(initial = {}) {
   for (const name of ['scripts/personal-superagent', 'scripts/dsh-superagent', 'lib/index.js', 'loom/dist/client/index.html']) {
     fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true }); fs.writeFileSync(path.join(root, name), '')
   }
-  const calls = [], status = { pids: [123], cwd: root, url: 'http://127.0.0.1:3082', manually_stopped: false, health: { runtime: 'ready', feishu: 'ready', evals: 'error' }, setup: null, ...initial }
+  const calls = [], status = { pids: [123], cwd: root, url: 'http://127.0.0.1:3082', owned: true, manually_stopped: false, health: { runtime: 'ready', feishu: 'ready', evals: 'error' }, setup: null, ...initial }
   const snapshot = { paused: false, model: 'dashscope/qwen3.8-flash', tasks: [{ id: 't1', title: '总结', status: 'open', completed: false }], artifacts: [{ subject: 'a1' }], connection: { appId: 'cli_test', name: '个人助手' } }
   const runtime = new RuntimeLink({ backendRoot: root }, { executable: () => '/fake/binary', request: async () => snapshot,
     run: async (program, args, options) => {
@@ -66,6 +66,24 @@ test('refuses duplicate processes, a mismatched repository and an unavailable ru
   runtime.request = async () => { throw new Error('secret') }
   await runtime.action('start', true)
   assert.equal(runtime.state.phase, 'unavailable'); assert.equal(calls.filter(call => call.args[0] === 'start').length, 0)
+})
+test('explicitly stops the owned assistant while its workspace API is unavailable', async () => {
+  const { runtime, calls } = fixture()
+  runtime.request = async () => { throw new Error('workspace unavailable') }
+  assert.equal((await runtime.probe()).connected, false)
+  await runtime.action('stop')
+  assert.equal(calls.filter(call => call.args[0] === 'stop').length, 0)
+  assert.equal((await runtime.action('stop', true)).phase, 'stopped')
+  assert.equal(calls.filter(call => call.args[0] === 'stop').length, 1)
+})
+test('rechecks process ownership before explicit stop', async () => {
+  for (const change of [{ pids: [123, 456] }, { pids: [null] }, { cwd: '/another-project' }, { url: 'http://127.0.0.1:3083' }, { owned: false }]) {
+    const { runtime, status, calls } = fixture()
+    assert.equal((await runtime.probe()).connected, true)
+    Object.assign(status, change)
+    await runtime.action('stop', true)
+    assert.deepEqual(calls.map(call => call.args[0]), ['status', 'status'])
+  }
 })
 test('reports missing dependencies and build outputs before attempting to execute anything', async () => {
   const { root, runtime, calls } = fixture()

@@ -15,6 +15,7 @@ const statuses: Record<string, string> = {
   queued: '等待投递', sending: '正在投递', sent: '已发到飞书', submitted: '邮箱服务器已接收', unknown: '结果待核查',
   cancelled: '已取消', blocked: '投递受阻', local: '已保留在 Loom',
 };
+export const deliveryStatus = (status: string) => statuses[status] ?? status;
 
 /** Default or per-task delivery. Saving only affects later finals; "send now" publishes one fixed version once. */
 export function Delivery({ setting, receipts = [], task, version, disabled, save, sendNow }: {
@@ -59,7 +60,7 @@ export function Delivery({ setting, receipts = [], task, version, disabled, save
       <span className="lv-fine">同一版本和目的地不会重复投递</span>
     </div>}
     {receipts.length > 0 && <ul className="lv-receipts">{receipts.slice(0, 5).map(r =>
-      <li key={r.id}><strong>v{r.version} · {statuses[r.status] ?? r.status}</strong><span>{r.destination} · {when(r.updatedAt)}</span>{r.detail && <p>{r.detail}</p>}</li>)}</ul>}
+      <li key={r.id}><strong>v{r.version} · {deliveryStatus(r.status)}</strong><span>{r.destination} · {when(r.updatedAt)}</span>{r.detail && <p>{r.detail}</p>}</li>)}</ul>}
     <p className="lv-fine">设置只影响之后的定稿，不补发历史；暂停、接管、改稿或撤销授权会让旧的排队投递失效。</p>
     {error && <p className="lv-error" role="alert">{error}</p>}
   </div>;

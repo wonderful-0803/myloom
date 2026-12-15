@@ -45,6 +45,7 @@ export const KV = {
   /** Runtime: the main Session's ID. */
   runtime: { masterId: record<string>('master-id') },
   group: { reads: family<string[], [ticket: string]>('group-context-reads:') },
+  teamProject: family<unknown>('team-project:'),
   workerTeam: { binding: family<SpecialistBinding, [ticket: string]>('worker-specialist:') },
   meetings: { record: family<MeetingRecording, [id: string]>('meeting-recording:'), message: family<MeetingMessage, [id: string]>('meeting-message:') },
   /** Task control leases and operator handover history. */
@@ -67,7 +68,15 @@ export const KV = {
     removed: family<{ owner: string; groupSpace?: string; revision: number }, [id: string]>('delegation-removed:'),
   },
   /** Private StateStore-backed summary schedules, published reports, and execution records. */
-  groupSummaries: { config: family<unknown>('summary/config/'), report: family<unknown>('summary/report/'), run: family<unknown>('summary/run/') },
+  groupSummaries: { config: family<unknown>('summary/config/'), report: family<unknown>('summary/report/'), run: family<unknown>('summary/run/'),
+    hierarchy: family<unknown>('summary/hierarchy/') },
+  /** Owner-scoped current projects and their weekly report evidence. */
+  weeklyProjects: { board: family<unknown>('weekly-projects/board/'),
+    history: family<unknown, [board: string, event: string]>('weekly-projects/history/', (board, event) => board + '/' + event) },
+  /** Private Base publication bindings, exports, target reservation and reconciliation receipts. */
+  summaryBase: { binding: family<unknown>('summary-base/binding/'), publication: family<unknown>('summary-base/publication/'),
+    export: family<unknown>('summary-base/export/'), target: family<string>('summary-base/target/'),
+    rows: family<unknown>('summary-base/rows/'), pointer: family<unknown>('summary-base/pointer/') },
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
   sessions: { prompts: family<number[], [session: string]>('session-prompts:') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */
@@ -77,6 +86,7 @@ export const KV = {
   sources: { labels: family<Record<string, string>, [source: string]>('source-labels:') },
   /** Feishu Workbench onboarding state. Secrets are kept in a private file, never in this KV record. */
   workbench: { guideSeen: family<{ seen: true }, [guideKey: string]>('workbench-intro:'),
+    releaseSeen: family<{ seen: true }, [receiptKey: string]>('workbench-release:'),
     legacyGuideSeen: family<{ seen: true }, [portalIdentity: string]>('workbench-intro-v1:'),
     bot: record<WorkbenchBotConnectionRecord | undefined>('workbench-bot-connection') },
   /**

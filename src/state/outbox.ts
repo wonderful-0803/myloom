@@ -1,7 +1,7 @@
 /** External delivery is an intent + receipt, never a database transaction around network I/O. */
 import { randomUUID } from 'node:crypto'
 import type { OutboundMessage } from '../core/index.ts'
-import { control, requireAgent, settleHeld } from './controls.ts'
+import { control, requireAgent, settleHeld, WorkspacePaused } from './controls.ts'
 import { hash } from './hash.ts'
 import { StateConflict, validateScope } from './ports.ts'
 import type { StateScope, StateStore, StateTransaction } from './ports.ts'
@@ -85,7 +85,11 @@ export class DurableOutbox {
       if (pending.some(({ id: otherId, value }) => otherId !== id && ['pending', 'sending', 'unknown'].includes(value.status)
         && value.message.channel.source === row.value.message.channel.source && value.message.channel.thread === row.value.message.channel.thread
         && (value.order === undefined || value.order < row.value.order!))) throw new DeliveryPending('Earlier delivery in this conversation is unresolved')
-      const ticketId = row.value.message.ticketId!, fence = await requireAgent(tx, ticketId, row.value.controlRevision)
+      const ticketId = row.value.message.ticketId!
+      const fence = await requireAgent(tx, ticketId, row.value.controlRevision).catch((error: unknown) => {
+        if (error instanceof WorkspacePaused) throw new DeliveryPending('Delivery is waiting for the workspace to resume')
+        throw error
+      })
       const token = randomUUID()
       row.value.status = 'sending'; row.value.token = token; row.value.attemptUntil = await tx.now() + this.attemptMs
       fence.value.operations.push({ id: `outbox:${id}:${token}`, status: 'running', at: await tx.now() }); fence.value.drained = false
@@ -111,10 +115,13 @@ export class DurableOutbox {
     if (!actor.trim() || note.trim().length < 10) throw new Error('Delivery reconciliation needs an actor and concrete evidence')
     await this.store.transaction(this.scope, async tx => {
       const row = await tx.get<DeliveryIntent>('outbox', id)
-      if (!row || row.value.status !== 'unknown') throw new StateConflict('Only unknown delivery can be reconciled')
+      if (!row) throw new StateConflict('Unknown delivery intent')
+      const heldUnsent = status === 'dropped' && row.value.status === 'pending' && !row.value.token
+        && !!(await tx.jobs.get('outbox.send', id))?.held
+      if (row.value.status !== 'unknown' && !heldUnsent) throw new StateConflict('Reconciliation requires unknown delivery or a held unsent delivery to drop')
       await this.transport.authorize(tx, row.value)
       const ticketId = row.value.message.ticketId!, fence = await control(tx, ticketId)
-      fence.value.operations = fence.value.operations.filter(op => op.id !== `outbox:${id}:${row.value.token}`)
+      if (row.value.status === 'unknown') fence.value.operations = fence.value.operations.filter(op => op.id !== `outbox:${id}:${row.value.token}`)
       fence.value.history.push({ revision: fence.value.revision, action: `reconcile-delivery:${id}`, actor, note, at: await tx.now() })
       settleHeld(fence.value)
       await tx.put('control', ticketId, fence.value, fence.revision)

@@ -56,7 +56,7 @@ details[open] > .lv-delegation-disclosure .lv-delegation-chevron { transform: ro
   min-height: 44px;
   padding-inline: 4px;
 }
-.lv-delegation-entry-actions .lv-link.is-danger { color: var(--lv-bad); }
+.lv-delegation-controls .lv-link.is-danger { color: var(--lv-bad); }
 .lv-delegation-controls .lv-switch::after {
   content: '';
   position: absolute;

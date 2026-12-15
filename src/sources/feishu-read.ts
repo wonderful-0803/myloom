@@ -51,7 +51,7 @@ export function feishuResource(resource: string) {
   }
   return { triggerId: match[1]!, section: match[2]!, cursor: match[3] ? decodeURIComponent(match[3]) : undefined }
 }
-async function sourceOf(commands: Commands, ref: FeishuRef) {
+async function sourceOf(commands: Pick<Commands, 'lark'>, ref: FeishuRef) {
   const id = messageId.parse(ref.messageId)
   // Use the raw mget endpoint to read parent/root IDs without triggering CLI thread expansion.
   const params = JSON.stringify({ message_ids: [id] })
@@ -66,7 +66,7 @@ async function sourceOf(commands: Commands, ref: FeishuRef) {
 export interface FeishuPage<M> { status: string; thread_id?: string; messages: M[]; next_resource: string | null; skipped?: number }
 export interface FeishuOne<M> { status: string; message: M | null }
 /** Fetches one message or a bounded topic page of a Trigger's source message with explicit pagination continuation. */
-export async function readFeishu(commands: Commands, ref: FeishuRef, resource: string, pageSize: number,
+export async function readFeishu(commands: Pick<Commands, 'lark'>, ref: FeishuRef, resource: string, pageSize: number,
   order: 'asc' | 'desc' = 'asc'): Promise<FeishuPage<FeishuMessage> | FeishuOne<FeishuMessage>> {
   const request = feishuResource(resource)
   if (request.triggerId !== ref.triggerId) throw new Error('A Feishu source trigger is required')
@@ -94,6 +94,45 @@ export async function readFeishu(commands: Commands, ref: FeishuRef, resource: s
   if (!message) throw new Error('The requested Feishu message is unavailable; do not infer its contents')
   if (message.chat_id !== source.chat_id) throw new Error('Feishu returned a message outside the source chat')
   return { status: message.deleted ? 'deleted' : 'available', message }
+}
+
+// Negative positions returned by Feishu cannot be used in a chat or thread link.
+const position = z.union([z.string().regex(/^-?\d{1,18}$/), z.number().int()]).nullish()
+  .transform(value => String(value).startsWith('-') ? undefined : value)
+const exactMessage = HistoricalMessageSchema.extend({ message_id: messageId, create_time: z.string().regex(/^\d{13}$/),
+  updated: z.boolean().optional(), update_time: z.string().optional(), message_position: position, thread_message_position: position,
+  mentions: z.array(z.object({ key: z.string().optional(), name: z.string().optional() })).optional(),
+})
+export type FeishuExactMessage = z.infer<typeof exactMessage>
+
+export async function readFeishuMessages(read: (path: string) => Promise<unknown>, ids: readonly string[]): Promise<FeishuExactMessage[]> {
+  const parsed = z.array(messageId).min(1).max(20).parse(ids), params = new URLSearchParams()
+  for (const id of parsed) params.append('message_ids', id)
+  const result = await read('/open-apis/im/v1/messages/mget?' + params)
+  return z.object({ items: z.array(exactMessage).length(parsed.length) }).parse(result).items
+}
+
+export function feishuExactMessageLink(message: FeishuExactMessage, threadId?: string): string | undefined {
+  const threadPosition = message.thread_message_position
+  if (threadId && threadPosition != null) {
+    const params = new URLSearchParams({ openthreadid: threadId, openchatid: message.chat_id,
+      open_thread_id: threadId, open_chat_id: message.chat_id, thread_position: String(threadPosition) })
+    return 'https://applink.feishu.cn/client/thread/open?' + params
+  }
+  if (message.message_position != null)
+    return 'https://applink.feishu.cn/client/chat/open?' + new URLSearchParams({ openChatId: message.chat_id, position: String(message.message_position) })
+}
+
+export async function readFeishuTopic(commands: Pick<Commands, 'lark'>, ref: FeishuRef, pageSize: number) {
+  const source = await sourceOf(commands, ref)
+  const threadId = source.thread_id
+  if (!threadId) return { threadId, messages: [] as FeishuExactMessage[], hasMore: false }
+  const params = { container_id_type: 'thread', container_id: threadId, page_size: pageSize, sort_type: 'ByCreateTimeDesc' }
+  const raw = await commands.lark(['api', 'GET', '/open-apis/im/v1/messages', '--params', JSON.stringify(params)])
+  const result = z.object({ items: z.array(exactMessage).max(pageSize), has_more: z.boolean() }).parse(raw)
+  if (result.items.some(message => message.chat_id !== source.chat_id || message.thread_id !== threadId))
+    throw new Error('Feishu returned messages outside the source thread')
+  return { threadId, messages: result.items, hasMore: result.has_more }
 }
 function isoTime(value: string): string {
   try { return feishuTime(value) } catch { return value }

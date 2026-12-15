@@ -14,9 +14,9 @@ let sleepers: ChildProcess[] = []
 const control = (profile: string) => join(root, '.artifacts', 'control', 'profiles', profile)
 const program = (name: string, body: string) => writeFileSync(join(root, 'bin', name), `#!/bin/sh\n${body}\n`, { mode: 0o755 })
 /** Spawn a dummy process whose PID can be listed by the fake ps binary; ignoreInterrupt simulates a hung graceful stop. */
-function sleeper(ignoreInterrupt = false): number {
+function sleeper(ignoreInterrupt = false, cwd?: string): number {
   const [program, args] = ignoreInterrupt ? ['sh', ['-c', 'trap "" INT; exec sleep 60']] as const : ['sleep', ['60']] as const
-  const child = spawn(program, [...args], { stdio: 'ignore' })
+  const child = spawn(program, [...args], { cwd, stdio: 'ignore' })
   sleepers.push(child)
   return child.pid!
 }
@@ -71,6 +71,40 @@ it('refuses to stop when two processes serve the profile, before it writes the s
   processes(service(sleeper()), `${sleeper()} node node /opt/dsh --profile=superagent`)
   expect(await run('stop')).toMatchObject({ code: 1, stderr: expect.stringContaining('Multiple dsh-superagent processes found') })
   expect(existsSync(join(control('superagent'), 'manually-stopped'))).toBe(false)
+})
+it('requires the service PID to own the checkout and selected address before a desktop stop', async () => {
+  const owned = sleeper(false, root), other = sleeper()
+  const checkout = realpathSync(root)
+  const canVerify = process.platform === 'linux' || process.platform === 'darwin'
+  const port = 39999, url = `http://127.0.0.1:${port}`
+  const stop = () => run('stop', '--require-owned', '--url', url, '--stop-timeout', '2')
+  for (const { pid, directory, address, verified } of [
+    { pid: other, directory: join(checkout, 'scripts'), address: `127.0.0.1:${port}`, verified: false },
+    { pid: owned, directory: checkout, address: `127.0.0.1:${port + 1}`, verified: false },
+    { pid: owned, directory: checkout, address: `127.0.0.1:${port}`, verified: canVerify },
+  ]) {
+    processes(service(pid))
+    if (process.platform === 'linux') {
+      program('ss', `echo 'LISTEN 0 511 ${address} 0.0.0.0:* users:(("node",pid=${pid},fd=9))'`)
+    } else if (process.platform === 'darwin') {
+      program('lsof', `case " $* " in *" -p ${pid} "*) ;; *) exit 1 ;; esac
+case " $* " in
+  *" -d cwd "*) cat <<'END_CWD'
+p${pid}
+fcwd
+n${directory}
+END_CWD
+    ;;
+  *" -i4TCP:${port} "*) printf '%s\\n' 'p${pid}' 'f9' 'n${address}' ;;
+  *) exit 1 ;;
+esac`)
+    }
+    expect(await status('superagent', url)).toMatchObject({ pids: [pid], owned: verified })
+    expect(await stop()).toMatchObject({ code: verified ? 0 : 1 })
+    expect(await status('superagent', url)).toMatchObject({
+      pids: verified ? [] : [pid], manually_stopped: verified, owned: false,
+    })
+  }
 })
 it('keeps a stop per profile', async () => {
   expect(await run('stop', '--profile', 'one')).toMatchObject({ code: 0, stdout: expect.stringContaining('Automatic recovery is paused') })

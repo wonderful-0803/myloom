@@ -59,7 +59,11 @@ class RuntimeLink {
     const found = installation(this.root)
     if (!found.valid) throw new Error(found.missing[0])
     if (this.native) { this.native.root = found.root; return this.native.invoke(action, explicit) }
-    return this.run(path.join(found.root, 'scripts/personal-superagent'), [action, '--url', this.base, '--timeout', '45', '--stop-timeout', '45', ...this.profile ? ['--profile', this.profile] : [], ...action === 'start' && !explicit ? ['--respect-stop'] : []],
+    const args = [action, '--url', this.base, '--timeout', '45', '--stop-timeout', '45']
+    if (this.profile) args.push('--profile', this.profile)
+    if (action === 'start' && !explicit) args.push('--respect-stop')
+    if (action === 'stop') args.push('--require-owned')
+    return this.run(path.join(found.root, 'scripts/personal-superagent'), args,
       { cwd: found.root, env: this.environment(), timeout: action === 'status' ? 9000 : 55_000, maxBuffer: 128 * 1024, encoding: 'utf8', windowsHide: true })
   }
   environment() { return { ...process.env, ...this.runtimeHome ? { DSH_PERSONAL_HOME: this.runtimeHome, DSH_AGENTS_HOME: path.join(path.dirname(this.runtimeHome), 'agents') } : {} } }
@@ -78,21 +82,23 @@ class RuntimeLink {
     let status
     try { status = JSON.parse((await this.invoke('status')).stdout) }
     catch { return this.state = { phase: 'unavailable', connected: false, backendRoot: this.root, serviceURL: this.base, message: '暂时无法检查本机助手，请重新检测。' } }
-    const common = { backendRoot: this.root, serviceURL: this.base, connected: false, intentionallyStopped: status.manually_stopped === true }
-    if (!Array.isArray(status.pids) || status.pids.length > 1 || status.cwd !== this.root || status.url !== this.base)
+    const common = { backendRoot: this.root, serviceURL: this.base, connected: false, intentionallyStopped: status?.manually_stopped === true }
+    if (!Array.isArray(status?.pids) || status.pids.length > 1 || status.pids.some(pid => !Number.isSafeInteger(pid) || pid <= 0)
+      || status.cwd !== this.root || status.url !== this.base)
       return this.state = { ...common, phase: 'unavailable', message: '助手进程或连接归属不一致，已阻止重复启动。' }
     if (!status.pids.length) return this.state = { ...common, phase: 'stopped', message: common.intentionallyStopped ? '你已停止本机助手，点击启动后才会继续。' : '已找到现有配置，准备启动本机助手。' }
-    if (status.setup) return this.state = { ...common, phase: 'setup', message: '已找到助手，还需完成飞书或模型的本机配置。' }
+    const running = { ...common, canStop: status.owned === true }
+    if (status.setup) return this.state = { ...running, phase: 'setup', message: '已找到助手，还需完成飞书或模型的本机配置。' }
     try {
       const snapshot = await this.request(this.base, '/orchestrator/api/loom')
       if (!Array.isArray(snapshot.tasks) || !Array.isArray(snapshot.artifacts) || typeof snapshot.model !== 'string' || typeof snapshot.connection?.appId !== 'string') throw new Error('Invalid workspace')
       this.snapshot = snapshot
-      return this.state = { ...common, phase: 'ready', connected: true, message: snapshot.paused ? '本机助手已连接 · 后台执行已暂停' : Object.values(status.health || {}).includes('error') ? '本机助手已连接 · 有组件需要检查' : '本机助手已连接', paused: snapshot.paused,
+      return this.state = { ...running, phase: 'ready', connected: true, message: snapshot.paused ? '本机助手已连接 · 后台执行已暂停' : Object.values(status.health || {}).includes('error') ? '本机助手已连接 · 有组件需要检查' : '本机助手已连接', paused: snapshot.paused,
         model: snapshot.model.slice(0, 100), botName: String(snapshot.connection.name || '飞书助手').slice(0, 100),
         tasks: snapshot.tasks.length, active: snapshot.tasks.filter(task => !task.completed && task.status === 'open').length,
         attention: snapshot.tasks.filter(task => task.status === 'blocked').length, artifacts: snapshot.artifacts.length,
         components: Object.entries(status.health || {}).filter(([name]) => ['runtime', 'models', 'feishu', 'history', 'evals', 'result'].includes(name)).map(([name, state]) => ({ name, state })) }
-    } catch { return this.state = { ...common, phase: 'unavailable', message: '服务正在运行，个人工作空间暂不可用；请检查配置，不会启动第二个服务。' } }
+    } catch { return this.state = { ...running, phase: 'unavailable', message: '服务正在运行，个人工作空间暂不可用；请检查配置，不会启动第二个服务。' } }
   }
   async action(action, explicit = false) {
     if (this.operation) return this.operation
@@ -106,7 +112,7 @@ class RuntimeLink {
     const before = await this.probe()
     if (action === 'start' && before.phase !== 'stopped') return before
     if (action === 'start' && before.intentionallyStopped && !explicit) return before
-    if (action === 'stop' && !before.connected) return before
+    if (action === 'stop' && !before.canStop) return before
     this.busy = true
     this.state = { ...this.state, phase: action === 'start' ? 'starting' : 'stopping', message: action === 'start' ? '正在启动本机助手…' : '正在安全停止助手…' }
     this.changed?.()

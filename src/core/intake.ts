@@ -42,6 +42,11 @@ export class Intake extends EnginePart {
         const followed = !!thread.context?.includes(ticketId)
         const resumes = trigger.human && ticket?.ended?.by !== 'human' && !followed
         if (!ticket || (!liveTicket(ticket) && !resumes)) continue
+        if (ticket.attention?.requesterOnly && !ticket.ended) {
+          const origin = this.source(ticket)
+          if (!origin || !trigger.human || followed || trigger.actor.id !== origin.actor.id || trigger.actor.source !== origin.actor.source
+            || trigger.at < origin.at || thread.key !== threadKey(origin.threads[0]!)) continue
+        }
         reached.set(ticketId, { ticket, context: followed && (reached.get(ticketId)?.context ?? true) })
       }
       this.repo.threads.save(thread)

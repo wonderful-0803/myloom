@@ -4,6 +4,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { families, LeaseLost, StateClosed, StateConflict, validateScope } from './ports.ts'
 import type { Family, Job, JobClaim, JobPool, RecordIndex, RecordQuery, SessionLease, StateChange, StateRecord, StateScope, StateTransaction } from './ports.ts'
 import { kvOwner } from './kv.ts'
+import { KV } from '../kv.ts'
 
 export interface SqlResult { rows: Record<string, unknown>[]; count: number }
 export interface SqlConnection { query(sql: string, parameters?: readonly unknown[]): Promise<SqlResult> }
@@ -101,7 +102,9 @@ export class SqlTransaction implements StateTransaction {
       restore: <T>(kind: Family, id: string, value: T, revision: number, index?: RecordIndex, deleted?: boolean) => this.track(this.restore(kind, id, value, revision, index, deleted)),
       remove: (kind, id, expected) => this.track(this.remove(kind, id, expected)),
       changes: (after, count) => this.track(this.changes(after, count)),
+      workbenchState: () => this.track(this.workbenchState()),
       jobs: {
+        get: (kind, id) => this.track(this.jobs.get(kind, id)),
         enqueue: <T>(kind: string, id: string, value: T, delayMs?: number) => this.track(this.jobs.enqueue(kind, id, value, delayMs)),
         claim: <T>(owner: string, ttlMs: number, kinds: readonly string[], pool?: JobPool) => this.track(this.jobs.claim<T>(owner, ttlMs, kinds, pool)),
         renew: (claim, ttlMs) => this.track(this.jobs.renew(claim, ttlMs)),
@@ -176,6 +179,11 @@ export class SqlTransaction implements StateTransaction {
     }
     if (input.relation !== undefined) { parameters.push(input.relation); sql += ` AND relation_key=$${parameters.length}` }
     if (input.active !== undefined) { parameters.push(input.active ? 1 : 0); sql += ` AND active=$${parameters.length}` }
+    for (const [field, value] of Object.entries(input.textFields ?? {})) {
+      const fieldParameter = parameters.push(this.postgres ? field : `$.${JSON.stringify(field)}`)
+      const expression = this.postgres ? `body->>($${fieldParameter}::text)` : `json_extract(body,$${fieldParameter})`
+      sql += ` AND ${expression}=$${parameters.push(value)}`
+    }
     parameters.push(limit(input.limit)); sql += ` ORDER BY ${input.recent ? 'sort_at DESC,id DESC' : 'id'} LIMIT $${parameters.length}`
     return (await this.query(sql, parameters)).rows.map(row => ({ id: String(row.id), revision: number(row.revision), value: this.decode<T>(row.body), ...(input.recent ? { at: String(row.sort_at) } : {}),
       ...(input.includeIndex ? { index: { relation: String(row.relation_key), active: !!row.active, at: String(row.sort_at) } } : {}), ...(input.includeDeleted ? { deleted: !!row.deleted } : {}) }))
@@ -220,6 +228,30 @@ export class SqlTransaction implements StateTransaction {
     if (!Number.isSafeInteger(after) || after < 0) throw new Error('Invalid change cursor')
     return (await this.query('SELECT cursor,family,id,revision,deleted FROM loom_state_changes WHERE tenant=$1 AND space=$2 AND cursor>$3 ORDER BY cursor LIMIT $4',
       [...this.prefix, after, limit(count)])).rows.map(row => ({ cursor: number(row.cursor), family: row.family as Family, id: String(row.id), revision: number(row.revision), deleted: !!row.deleted }))
+  }
+  async workbenchState() {
+    const change = (await this.query(`SELECT cursor FROM loom_state_changes WHERE tenant=$1 AND space=$2 AND (
+      family IN ('installation','settings','migration','ticket','trigger','decision','disposition','thread','control','artifact-head','artifact-version')
+      OR (family='source-state' AND (id LIKE 'deadline/%' OR id LIKE 'group-request/%' OR id LIKE 'group-history/%'))
+      OR (family='audit' AND id LIKE 'signal/feishu/%')
+      OR (family='grant' AND id='codex-worker/selection')
+      OR (family='kv' AND (id LIKE $3 OR id LIKE $4 OR id LIKE $5 OR id LIKE $6))
+    ) ORDER BY cursor DESC LIMIT 1`, [
+      ...this.prefix, KV.results.receipt.prefix + '%', KV.results.setting.prefix + '%',
+      KV.workerTeam.binding.prefix + '%', KV.meetings.record.prefix + '%',
+    ])).rows[0]
+    // Held jobs, pending Worker turns and live leases also affect the workbench but have no change cursor.
+    const jobs = (await this.query(`SELECT kind,key,generation,sequence,held FROM loom_state_jobs WHERE tenant=$1 AND space=$2
+      AND ((kind IN ('domain.launch','domain.input')) OR (held IS NOT NULL AND sequence <= COALESCE((
+        SELECT sequence FROM loom_state_jobs WHERE tenant=$1 AND space=$2 ORDER BY sequence LIMIT 1 OFFSET 999
+      ),sequence))) ORDER BY sequence`, this.prefix)).rows
+    const leases = (await this.query(`SELECT session_id FROM loom_state_leases WHERE tenant=$1 AND space=$2
+      AND session_id LIKE 'worker-%' AND owner<>'' AND expires>$3 ORDER BY session_id`, [...this.prefix, await this.now()])).rows
+    const phase = this.postgres ? "body->'progress'->>'phase'" : "json_extract(body,'$.progress.phase')"
+    const localWorkers = (await this.query(`SELECT id,${phase} AS phase FROM loom_state_records WHERE tenant=$1 AND space=$2
+      AND family='execution' AND active=1 AND deleted=0 AND id LIKE 'codex-worker/work/%' ORDER BY id`, this.prefix)).rows
+    return [change ? String(change.cursor) : '0', jobs.map(row => [row.kind, row.key, String(row.generation), String(row.sequence), row.held]),
+      leases.map(row => row.session_id), localWorkers.map(row => [row.id, row.phase])]
   }
   readonly jobs = {
     enqueue: async <T>(kind: string, id: string, value: T, delayMs = 0): Promise<Job<T>> => {
@@ -289,6 +321,11 @@ export class SqlTransaction implements StateTransaction {
       if (!Number.isSafeInteger(generation) || generation < 1) throw new Error('Invalid job generation')
       return (await this.query(`UPDATE loom_state_jobs SET held=NULL,due=$6 WHERE tenant=$1 AND space=$2 AND kind=$3 AND key=$4 AND generation=$5 AND held IS NOT NULL`,
         [...this.prefix, kind, id, generation, await this.now()])).count === 1
+    },
+    get: async <T>(kind: string, id: string): Promise<Job<T> | undefined> => {
+      key(kind); key(id)
+      const row = (await this.query('SELECT * FROM loom_state_jobs WHERE tenant=$1 AND space=$2 AND kind=$3 AND key=$4', [...this.prefix, kind, id])).rows[0]
+      return row && this.job<T>(row)
     },
     cancel: async (kind: string, id: string): Promise<void> => { key(kind); key(id); await this.query('DELETE FROM loom_state_jobs WHERE tenant=$1 AND space=$2 AND kind=$3 AND key=$4', [...this.prefix, kind, id]) },
     list: async <T>(count?: number): Promise<Job<T>[]> => (await this.query('SELECT * FROM loom_state_jobs WHERE tenant=$1 AND space=$2 ORDER BY sequence LIMIT $3', [...this.prefix, limit(count)])).rows.map(row => this.job<T>(row)),

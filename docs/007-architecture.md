@@ -298,6 +298,21 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sync/codex.ts` | Read-only exact-project capture, visible-text filtering, overlapping latest reads and historical pagination backfill |
 | `src/sync/client.ts` | Owner-bound connector, independent collection/AI grants, durable upload receipts, revocation checks and grounded continuation context |
 | `src/sync/mcp.ts` | Read-only MCP stdio adapter using the official SDK, connected only to the local Loom owner API |
+| `src/sync/shared-context-client.ts` | HTTPS client and employee-specific signature for one approved Feishu topic |
+| `src/sync/shared-context-browser.ts` | Loopback browser handoff of one-use codes for Linux topic preview, project setup, and cross-platform personal Agent pairing |
+| `src/sync/shared-context-mcp.ts` | Managed Codex read-only MCP bridge for one approved Feishu topic |
+| `src/sync/team-project-mcp.ts` | Project-bound MCP over stdio. Reads the current project and stages a private contribution or a draft for group approval over HTTPS. |
+| `src/sync/team-project-client.ts` | TLS transport for the project agent and its setup. Rejects redirects and caps responses. |
+| `src/sync/team-project-connect.ts` | Native confirmation, per-project Codex MCP registration, and private credential storage |
+| `src/sync/shared-context-open.ts` | Linux workbench link handler and optional personal Agent supervisor |
+| `src/sync/codex-worker.ts` | Native device consent, Agent selection, private connection storage, and leased HTTPS work claims and receipts |
+| `src/sync/desktop-personal-agent.ts` | Electron pairing listener and encrypted device state for Windows and Apple Silicon Mac |
+| `src/sync/desktop-agent-errors.ts` | Bounded desktop pairing diagnostics for native login and isolation failures |
+| `src/sync/local-agent-sandbox.ts` | Shared Linux process isolation, start fencing and restricted provider transport |
+| `src/sync/managed-codex.ts` | Isolated Codex App Server and validation of bounded text turns |
+| `src/sync/managed-desktop-codex.ts` | Native desktop CLI discovery, OS sandbox launch, outside-access probes and supervised text turns |
+| `src/sync/managed-google.ts` | Isolated Antigravity and Gemini CLI text turns using local authentication |
+| `src/sync/antigravity-keyring.ts` | Scoped Secret Service proxy for the single native Antigravity credential |
 | `src/sync/index.ts` | Embeddable sync service exports for isolated compiled-artifact checks |
 | `src/sync/feishu-drive.ts` | Fixed user-identity CLI authorization and Drive operations with private transfers, bounded files and safe errors |
 | `src/sync/feishu-config.ts` | Explicit desktop-owned user-profile preparation using only the existing app's file reference, plus safe setup diagnostics |
@@ -311,6 +326,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/setup.ts` | Setup problems: `SetupError`, with a code, the place that fixes it and the English text the log, the main Session and the panel share |
 | `src/personal-setup.ts` | Initializes versioned personal office settings in an explicitly owned desktop instance without importing or replacing existing credentials, history or state |
 | `src/group-mode.ts` | Optional shared-group mode schema, explicit masters and activation epochs, reused by the same Runtime, source gates and artifact boundaries |
+| `src/personal-agent.ts` | Shared personal Agent identifiers and display names |
 | `src/meeting-delegation.ts` | Browser-safe policy schema for recording-specific, confirm-first standing delegations |
 | `src/audio.ts` | Fixed local ASR subprocess, bounded structured output and process-group cancellation; no model-controlled paths or commands |
 | `src/document-format.ts` | Browser-safe Word output schema and immutable file metadata |
@@ -389,6 +405,14 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/tools/executor.ts` | An Executor Session's tools |
 | `src/app/http.ts` | The `/orchestrator/api` routes: the same-origin check, request limits and one status per kind of failure |
 | `src/app/loom.ts`, `src/app/loom-types.ts` | Owner-scoped Loom API and browser-safe records, reusing task controls, immutable artifacts, drafts and reviewed mail |
+| `src/app/team-project-types.ts`, `src/state/team-projects.ts` | Shared project versions, current member authorization, private Agent drafts, and approved Feishu delivery |
+| `src/app/codex-worker-types.ts`, `src/state/codex-workers.ts` | Worker pairing and routing contracts, durable assignment and control fences, and report publication |
+| `src/state/codex-worker-directory.ts` | Durable lookup from a pairing code or device credential to its own Feishu workspace |
+| `src/state/group-agent-access.ts` | Current Feishu group membership and workspace authority checks for Personal Agent connections |
+| `src/app/summary-project-rows.ts` | Shared report projection for project hierarchy, edits, evidence and published project rows |
+| `src/app/loom-search.ts` | Shared normalization, ranking and labels for authorized Loom search results |
+| `src/app/loom-releases.ts` | Workbench release versions, categorized notes and the current announcement receipt version |
+| `src/app/loom-guide.ts` | Workbench guide rounds and backward-compatible guide receipt versions |
 | `src/app/delegations.ts` | Owner-managed standing delegations: scoped versioned rules, revision checks, idempotent creation and atomic configuration receipts |
 | `src/app/task-progress.ts` | Read-only native task activity, step/tool durations and handover state; no raw commands, tool output or private reasoning |
 | `src/app/result-delivery.ts` | Owner-scoped default/per-task report delivery, fixed recipient grants, durable publication receipts and revocation/handover checks |
@@ -399,6 +423,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `loom/src/client/LiveApp.tsx`, `loom/src/client/live/live.css` | The live Loom workspace at `/orchestrator/loom/`: top navigation, snapshot polling, theme and the drawers; demo code stays separate and loads as its own chunk |
 | `loom/src/client/live/api.ts`, `loom/src/client/live/context.ts` | Workspace API client, shared labels and task state, and the context every page uses for writes and navigation |
 | `loom/src/client/live/GroupSpaces.tsx` | Authenticated company group selection, explicit registration/member verification and per-group source controls |
+| `loom/src/client/live/TeamProjects.tsx` | Member project page, current published version, contribution approval, and scoped Agent connection |
 | `loom/src/client/live/Pages.tsx` | Overview, tasks, deliverables and drafts, message inbox and connection settings |
 | `loom/src/client/live/Details.tsx` | Task drawer (controls, progress, delivery), document drawer (versions, edit, export, draft decisions, report file) and mail confirmation |
 | `loom/src/client/live/Delegations.tsx` | Standing delegations, Codex report scope and consent, base-rule mode and switches with independent revisions |
@@ -478,7 +503,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/state/app-group-admins.ts` | Verifies the current company bot's application administrator role for shared group admission |
 | `src/state/access.ts` | Installation and current user/source/task/artifact authority on external transactions |
 | `src/state/auth.ts` | Browser-bound one-use Feishu login and revocable external server sessions |
-| `src/state/live-context.ts` | Records bounded discussion and intake decisions for explicitly enabled research spaces |
+| `src/state/live-context.ts` | Collects bounded group discussion and handles contextual opportunity claims, evidence and deduplication |
+| `src/state/work-frequency.ts` | Group frequency history, event-time lookup, Router classification and quote validation |
+| `src/state/worker-turn.ts` | Projects the next action from saved reports and drained progress-only turns |
 | `src/state/memory-privacy.ts` | Body-free erasure markers kept outside the database recovery timeline |
 | `src/state/memory-workflow.ts` | Authorized Feishu inputs and artifact structure changes, native turn recall and private attribution |
 | `src/state/personal-installations.ts` | Tenant-verified employee bot ownership, one-time callback, group activation and runtime restore |
@@ -490,6 +517,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/state/product.ts` | Async Loom read models, actual progress, controls, versioned settings and group membership |
 | `src/state/feishu.ts` | Installation lease, finite event stream, authorized context and durable recovery cursors |
 | `src/state/group-history.ts` | Administrator-selected Feishu history ranges with durable pagination and context-only storage |
+| `src/state/group-request.ts` | Explicit Feishu group request feedback and task entry query validation |
+| `src/state/shared-context.ts` | Single-workspace topic consent, durable generation fencing, live recipient checks and atomic one-use text release |
+| `src/state/group-brief.ts` | Context-aware thread summaries and source evidence validation before delivery |
 | `src/state/feishu-cli.ts` | Strict bot identity, ready-marker/backpressure protocol, files and receipt transport |
 | `src/state/native.ts` | Real native DSH Session adapter with awaited input facts, tool guards, log-based model restoration, terminal pre-step drain and proved orderly-stop retry |
 | `src/state/results.ts` | Fixed-version original-thread attachments, ordered receipts and unknown-outcome protection |
@@ -499,14 +529,22 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/state/company-groups.ts`, `group-broker.ts`, `company-capacity.ts` | Explicit durable group directory, single leased Feishu stream, per-group native roots and shared bounded compute; see `docs/MULTI_GROUP.md` |
 | `src/state/backup.ts` | Portable offline state and blob rollback with CAS/tombstone retention and held jobs |
 | `src/worker-team.ts` | Versioned specialist selection, session plugin mount and ticket-scoped assignment |
+| `src/task-next-step.ts` | Browser-safe next actions for waiting tasks |
+| `src/work-frequency.ts` | Four ordered work frequencies, evidence categories and shared workbench explanations |
+| `src/work-summary.ts` | Work-summary intent, reporting period, concise and detailed writing instructions, and default length checks |
 | `src/state/worker-sandbox.ts`, `src/state/worker-capabilities.ts`, `scripts/company-worker-sandbox.mjs` | Worker capability/resource policy, task environment containment, and reviewed DSH sandbox adapter |
 | `src/state/signals.ts` | Feishu and Runner signal normalization, bounded coalescing keys, immutable audit traces and signal deduplication |
 | `src/state/context-opportunity.ts` | Offline StateStore adapter for contextual opportunity decisions, observe/auto disposition and durable replay deduplication; it does not start a source or Worker |
 | `src/state/meetings.ts` | Existing recording consent/ASR workflow on awaited external state and immutable transcript references |
 | `src/state/deadlines.ts` | Durable Feishu deadline clarification, exact-time confirmation and original-topic task dispatch |
+| `src/state/report-batches.ts` | Project-aware batching and bounded output-limit recovery for imported reports and subscriptions |
 | `src/state/group-summaries.ts` | Private summary schedules, source-backed project attribution, editable progress and durable run status |
+| `src/state/summary-base.ts`, `src/state/feishu-base.ts` | User-authorized, durable publication of report rows to a bound Feishu Base and its isolated CLI transport |
 | `src/state/summary-materials.ts` | Scoped Feishu attachment and cloud document reads for scheduled summaries |
 | `src/state/report-import.ts` | Validates local report formats and Feishu document references before private board import |
+| `src/app/weekly-project-types.ts` | Shared API types for private weekly-report projects, tasks and milestones, their dependencies, source evidence, and manual review and history |
+| `src/state/weekly-projects.ts` | Validates weekly-report observations and updates private project and work records, retaining source history and protecting manually confirmed fields and current state from older reports |
+| `src/state/task-material.ts` | Validates workbench interventions and extracts text from a scoped task attachment |
 | `src/meeting-minutes.ts` | Validates and renders the standard Word deliverable for meeting recordings |
 | `src/state/recovery.ts` | Evidence-based operator reconciliation without automatic resend or resume |
 | `src/dsh-state.ts` | Opt-in PostgreSQL native provider entry; company adoption explicitly selects the same authority |
@@ -543,11 +581,20 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `loom/src/client/live/GroupSpaces.test.tsx`, `api.test.ts` | Explicit group registration and in-flight request scope binding |
 | `tests/state-contract/product.spec.ts` | Blob/Word integrity, authorization, human edits, browser login, CSRF and live product HTTP |
 | `tests/state-contract/live-context.spec.ts` | Group research decisions, context authority and replay protection |
+| `tests/state-contract/work-frequency.spec.ts` | Frequency thresholds, scoped settings, event-time semantics and deduplicated native group work |
 | `tests/state-contract/employee-installations.spec.ts` | Isolated employee onboarding, callback replay, real HTTP ACL and runtime restore in SQLite and PostgreSQL |
 | `tests/state-contract/personal-memory.spec.ts` | Idle preemption, cross-session recall, correction and replay, private Word downloads, and authenticated account isolation |
 | `tests/state-contract/workspace-memory.spec.ts` | Durable compaction receipts, evidence validation, scope boundaries and recall above five results |
 | `tests/state-contract/group-history.spec.ts` | Isolated history import, cursor recovery, source authorization, passive replay and memory evidence |
+| `tests/state-contract/shared-context.spec.ts`, `tests/shared-context-mcp.spec.ts` | SQLite and PostgreSQL topic access, revocation, signature and one-use invariants, plus a real MCP stdio client with synthetic HTTPS |
+| `tests/state-contract/team-projects.spec.ts`, `team-project-workbench.spec.ts`, `tests/team-project-mcp.spec.ts` | Shared project versions, Feishu member intake, private draft approval, revocation, and workbench and Agent agreement over local TLS |
+| `tests/state-contract/codex-worker.spec.ts`, `tests/managed-codex.spec.ts` | Friday work assignment, device claim and delivery contracts, and the actual isolated Codex process with a synthetic model |
+| `tests/managed-desktop-codex.spec.ts` | Desktop platform and sealed-device file constraints, and opt-in pinned CLI permission/proxy verification |
+| `tests/managed-google.spec.ts` | Google CLI protocol and credential scoping, with an opt-in Antigravity live turn |
 | `tests/state-contract/report-import.spec.ts` | Local and authorized Feishu report imports, browser-bound grants, source evidence, deduplication and owner isolation |
+| `tests/state-contract/weekly-report-subscription.spec.ts` | Paginated Feishu weekly report backfill, directory alias deduplication, owner isolation, Beijing-time scheduling across restarts, and preservation of archived reports and manual edits during updates, failures and retries |
+| `tests/state-contract/weekly-projects.spec.ts` | Cross-period import contracts for stable project and work IDs, dependency-driven readiness, source history, manual confirmation, replay deduplication, historical backfills and owner isolation |
+| `tests/state-contract/summary-base.spec.ts` | Feishu user grants, template binding, uncertain write reconciliation, incremental project updates and report period ordering |
 | `tests/state-contract/workbench.spec.ts` | Feishu UID-only onboarding, bot identity probe, private secret storage, permission manifest state and business ACL separation |
 | `tests/state-contract/migration.spec.ts` | Frozen legacy import, retained human/binary versions, unknown sends and interrupted staging recovery |
 | `tests/state-contract/backup.spec.ts` | Portable cross-adapter rollback, revisions, tombstones, blobs, held jobs and stopped-source checks |
@@ -810,7 +857,9 @@ Point `DSH_HOME` at a temporary directory and create a new profile there. Copy t
 
 ## Open questions
 
-The Linux/macOS desktop adapter lives separately in `desktop/`: `main.cjs` owns the native shell and isolated workspace view; `runtime.cjs` connects to the existing personal service; `policy.cjs` restricts targets and notifications; `preload.cjs` exposes narrow shell-only IPC. `desktop/ui/` contains the local connection screen, `scripts/` packages/installs the application and renders the existing Loom mark, and `test/runtime.test.cjs` covers its authority and lifecycle boundaries. It never opens Store or starts a second bot consumer. Opt-in `smoke.cjs` exercises the actual desktop application and records screenshots without creating business work. `platform.cjs` supplies fixed Mac command locations and user data paths; `scripts/package-files.cjs` stages only explicit application inputs. `scripts/package-macos.cjs` builds, locally signs and verifies per-architecture Mac ZIPs, with `macos-smoke.cjs` checking an empty native first-run screen on the Mac runner. The workflow never receives personal credentials or launches an office Worker. `test/platform-package.test.cjs` covers path safety, portable defaults, package exclusions and icon structure.
+The desktop adapter lives in `desktop/`. `main.cjs` owns the native shell and isolated workspace view, `runtime.cjs` connects to the existing personal service, `policy.cjs` restricts targets and notifications, and `preload.cjs` exposes narrow shell-only IPC. `desktop/ui/` contains the local connection screen. The desktop app does not open Store or start another bot consumer. Opt-in `smoke.cjs` checks the application and records screenshots without creating business work. `platform.cjs` supplies fixed command locations and user data paths. `scripts/package-files.cjs` stages only explicit application inputs. `scripts/package-macos.cjs` builds, locally signs and verifies per-architecture Mac ZIPs, with `macos-smoke.cjs` checking an empty first-run screen. `test/runtime.test.cjs` and `test/platform-package.test.cjs` cover authority, lifecycle, package exclusions and asset structure.
+
+`desktop/personal-agent.cjs` runs as an optional connector mode in the same desktop app and handles native consent, device storage, wake and quit. The configured HTTPS workbench origin is supplied by the company package. `desktop/agent-supervisor.c` provides process identity, start fencing, cancellation and OS isolation probes. `scripts/package-personal-agent.cjs` stages the connector and builds the native helper on the target platform. The Windows configuration is scoped to one AppContainer SID by `scripts/windows-agent-network.ps1`. The connector uses Loom's existing device routes and does not alter Codex CLI configuration.
 
 - Trust: which Trigger fields are trusted, such as the Source's actor and Thread membership, and which are not, such as the body and quotes.
 - Deployment isolation: the agent's profile on its own pinned DeepSeek Harness installation, so upgrading DeepSeek Harness elsewhere does not break it.

@@ -96,6 +96,7 @@ const sink = createServer(async (req, res) => {
         assert.ok(messages.every(message => !/紫杉-731/.test(message.text)), 'Old Router recall must not survive a management action')
       if (phase === 'after-delete') assert.ok(messages.every(message => !/松柏-942/.test(message.text)), 'Removed memory must not enter Router history')
       output(undefined, 'orchestrator_eval_decide', { decision: 'accept', title: 'Quartz 对照记录', scope: '整理合成项目记录', worktree_name: 'quartz',
+        work_signal: { kind: 'request', subject: 'Quartz 对照记录', evidence: [{ id: current.candidate.triggers.at(-1).id, quote: current.candidate.triggers.at(-1).text.slice(0, 400) }] },
         rule_assessments: [{ rule_id: 'summary', matched: true, reason: '明确请求报告' }],
         direction: { implementation_requested: true, target_basis: 'specified', requires_design_decision: false, evidence: '本人明确要求撰写报告' },
         intent_evidence: '请生成报告', reason: '已提供明确的报告请求' }); return

@@ -12,7 +12,7 @@ export interface EngineOptions {
   assessor: Assessor
   executor: Executor
   outbox: Outbox
-  prepareTicket?: (ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>) => Ticket
+  prepareTicket?: (ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>, trigger?: Trigger) => Ticket
   now?: () => string
   emit?: (event: DomainEvent) => void
 }

@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -83,6 +84,35 @@ def processes(profile):
     return found + [pid] if pid not in found and running(pid, profile) else found
 
 
+def owns_endpoint(pid, url):
+    try:
+        address = urllib.parse.urlsplit(url)
+        if (address.scheme, address.hostname) != ('http', '127.0.0.1') or not address.port:
+            return False
+        port = address.port
+        if sys.platform == 'linux':
+            if (Path('/proc') / str(pid) / 'cwd').resolve(strict=True) != ROOT:
+                return False
+            result = subprocess.run(['ss', '-H', '-4ltnp', 'sport', '=', ':' + str(port)],
+                                    capture_output=True, text=True, timeout=2)
+            for line in result.stdout.splitlines():
+                fields = line.split()
+                if len(fields) > 5 and fields[3] in (f'127.0.0.1:{port}', f'0.0.0.0:{port}', f'*:{port}') and re.search(rf'\bpid={pid},', line):
+                    return result.returncode == 0
+            return False
+        if sys.platform == 'darwin':
+            target = ['lsof', '-nP', '-a', '-p', str(pid)]
+            cwd = subprocess.run([*target, '-d', 'cwd', '-Fn'], capture_output=True, text=True, timeout=2)
+            if cwd.returncode or 'n' + str(ROOT) not in cwd.stdout.splitlines():
+                return False
+            listeners = subprocess.run([*target, f'-i4TCP:{port}', '-sTCP:LISTEN', '-Fn'],
+                                       capture_output=True, text=True, timeout=2)
+            return listeners.returncode == 0 and any(name in listeners.stdout.splitlines() for name in (f'n127.0.0.1:{port}', f'n*:{port}'))
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False
+    return False
+
+
 def state(url):
     """Fetch health and setup status from the management API, or return None if unreachable."""
     request = urllib.request.Request(url.rstrip('/') + '/orchestrator/api/state',
@@ -128,6 +158,7 @@ def status(args):
     pids = processes(args.profile)
     current = state(args.url) if pids else None
     print(json.dumps({'pids': pids, 'cwd': str(ROOT), 'url': args.url,
+                      'owned': len(pids) == 1 and owns_endpoint(pids[0], args.url),
                       'manually_stopped': stopped(args.profile), 'health': current and current['health'],
                       'errors': current and current['errors'], 'setup': current and current['setup'],
                       'feishu': current and current['feishu']}, ensure_ascii=False, indent=2))
@@ -139,6 +170,8 @@ def stop(args, intentional=True):
     pids = processes(args.profile)
     if len(pids) > 1:
         raise RuntimeError('Multiple dsh-superagent processes found; refusing to choose one.')
+    if args.require_owned and pids and not owns_endpoint(pids[0], args.url):
+        raise RuntimeError('Process checkout and listening address could not be verified; refusing to stop.')
     # Write the stop marker before waiting so monitors respect the intentional stop even if graceful shutdown times out.
     if intentional:
         (control(args.profile) / 'manually-stopped').write_text(time.strftime('%Y-%m-%dT%H:%M:%S%z') + '\n')
@@ -228,6 +261,8 @@ def main():
                         help='Graceful shutdown timeout in seconds; running Executor Sessions finish their step first.')
     parser.add_argument('--respect-stop', action='store_true',
                         help='For monitoring: never start/restart after an intentional stop.')
+    parser.add_argument('--require-owned', action='store_true',
+                        help='Require proof that the process owns the checkout and loopback address before stopping.')
     args = parser.parse_args()
     if args.timeout <= 0 or args.stop_timeout <= 0:
         parser.error('--timeout and --stop-timeout must be positive')

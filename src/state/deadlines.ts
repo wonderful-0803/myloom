@@ -135,6 +135,8 @@ export class DeadlineRequests {
       return
     }
     if (!outcome.evalId || outcome.kind === 'stop' || outcome.audit?.workSignal === true) return
+    const signal = outcome.audit?.workFrequency
+    if (signal && typeof signal === 'object' && 'kind' in signal && signal.kind !== 'request') return
     if (outcome.kind === 'accept' && outcome.rules?.includes(GROUP_BRIEF_RULE.id)
       || !!trigger.meta.groupSignalSender && outcome.kind !== 'accept') return
     const candidate = proposedDeadline(trigger, outcome)

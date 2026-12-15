@@ -12,6 +12,7 @@ import { key, type AssessmentOutcome, type Mandate, type Policy, type PolicyEffe
   type Trigger, type ActorRef, type GateResult } from './core/index.ts'
 import { sameName } from './infra/text.ts'
 import { WORKER_COMMANDS } from './infra/environment.ts'
+import { includesFrequency, minimumFrequency, workFrequencies, type WorkSignalReview } from './work-frequency.ts'
 
 export const RuleIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/)
 export const RuleMatchSchema = z.object({ rule_id: RuleIdSchema, reason: z.string().trim().min(1).max(500) }).strict()
@@ -41,22 +42,29 @@ export interface Assessment {
  * A clear group request without an enabled rule can still be shown as a work signal.
  * @throws when `rule_assessments` does not cover every enabled rule exactly once, or an accept omits `intent_evidence`.
  */
-export function assessmentOutcome(assessment: Assessment, settings: Pick<Settings, 'policy' | 'eval'>, strength: Strength, triggers: readonly Trigger[] = []): AssessmentOutcome {
+export function assessmentOutcome(assessment: Assessment, settings: Pick<Settings, 'policy' | 'eval'>, strength: Strength, triggers: readonly Trigger[] = [], signal?: WorkSignalReview): AssessmentOutcome {
   const enabled = settings.policy.rules.filter(rule => rule.enabled)
   const judged = assessment.rule_assessments
   const ids = new Set(judged.map(item => item.rule_id))
   if (judged.length !== enabled.length || ids.size !== judged.length || enabled.some(rule => !ids.has(rule.id))) {
     throw new Error('Exactly one assessment for every enabled rule is required; disabled, unknown or missing rule IDs are not allowed')
   }
-  const matches = judged.filter(item => item.matched && enabled.some(rule => rule.id === item.rule_id && (!rule.delegation || delegationMatches(rule, triggers))))
+  let matches = judged.filter(item => item.matched && enabled.some(rule => rule.id === item.rule_id && (!rule.delegation || delegationMatches(rule, triggers))))
     .map(({ rule_id, reason }) => ({ rule_id, reason }))
+  const belowThreshold = !!signal && !includesFrequency(signal.frequency, minimumFrequency[signal.kind])
+  // Independently configured delegations retain their own matching and execution policy.
+  if (belowThreshold) matches = matches.filter(match => enabled.some(rule => rule.id === match.rule_id && rule.delegation))
   const evidence = assessment.intent_evidence ? { intent_evidence: assessment.intent_evidence } : {}
-  const audit = { matches, rule_assessments: judged, direction: assessment.direction, ...evidence }
+  const audit = { matches, rule_assessments: judged, direction: assessment.direction, ...evidence, ...(signal && { workFrequency: signal }) }
   if (assessment.decision !== 'accept') return { kind: assessment.decision, reason: assessment.reason, audit }
+  if (belowThreshold && !matches.length) return { kind: 'ignore', reason: '工作线索未达到本群工作频率', audit }
   const direction = AdmissionDirectionSchema.safeParse(assessment.direction)
+  const initiative = signal && signal.kind !== 'request' && !belowThreshold && direction.success
+    && direction.data.target_basis !== 'undetermined' && !direction.data.requires_design_decision
+    && (!matches.length || matches.some(match => enabled.some(rule => !rule.delegation && rule.id === match.rule_id)))
   const unsettled = strength === 'explicit'
     ? direction.success && (direction.data.target_basis === 'undetermined' || direction.data.requires_design_decision)
-    : !directionAllowed(assessment.direction)
+    : !directionAllowed(assessment.direction) && !initiative
   if (unsettled)
     return { kind: 'ignore', audit, reason: { code: 'directionUnsettled' } }
   const { title, scope, worktree_name: name } = assessment
@@ -126,6 +134,7 @@ export const PolicyConfigSchema = z.object({
 }).strict()
 export const EvalConfigSchema = z.object({
   mode: z.enum(['off', 'observe', 'auto']).default('observe'),
+  workFrequency: z.enum(workFrequencies).optional(),
   timeoutSeconds: z.number().int().min(LIMITS.evalTimeoutSeconds.min).max(LIMITS.evalTimeoutSeconds.max).default(120),
   model: RoleModelSchema.nullable().default(null),
 }).strict()

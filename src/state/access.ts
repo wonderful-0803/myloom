@@ -1,7 +1,7 @@
 /** Server-owned installation, current settings and resource authorization. Browser parameters never select scope. */
 import { z } from 'zod'
 import type { Ticket, Trigger } from '../core/index.ts'
-import { GROUP_BRIEF_RULE, groupMaster, groupWorkspace, inGroup } from '../group-mode.ts'
+import { GROUP_BRIEF_RULE, LEGACY_GROUP_BRIEF_INSTRUCTION, groupMaster, groupWorkspace, inGroup } from '../group-mode.ts'
 import { SettingsSchema, settingsPolicy } from '../policy.ts'
 import type { Settings } from '../policy.ts'
 import { feishuKind } from '../sources/feishu.ts'
@@ -19,7 +19,7 @@ export const InstallationSchema = z.object({ id: z.string().min(1).max(200), app
   botId: z.string().min(1), tenantKey: z.string().min(1), operator: z.string().regex(/^ou_[a-zA-Z0-9]+$/), enabled: z.boolean(),
   name: z.string().max(100), since: z.iso.datetime() }).strict()
 export type Installation = z.infer<typeof InstallationSchema>
-export interface SettingsRecord { revision: number; settings: Settings; at: string; actor: string }
+export interface SettingsRecord { revision: number; contextRevision?: number; settings: Settings; at: string; actor: string }
 export function ticketSourceIds(ticket: Ticket): string[] {
   return [...new Set([ticket.origin.triggerId, ...ticket.origin.triggerIds ?? [],
     ...ticket.inputs.flatMap(input => input.kind === 'trigger' ? [input.triggerId] : [])])]
@@ -57,8 +57,13 @@ export class ProductAccess {
     const group = groupWorkspace(settings)
     if (group && group.spaceId !== tx.scope.spaceId) throw new AccessDenied('Configured group space differs from the external state scope')
     if (group && group.operator !== installation.operator) throw new AccessDenied('Installation operator mapping changed')
-    if (group && !settings.policy.rules.some(rule => rule.id === GROUP_BRIEF_RULE.id)) settings.policy.rules.push(GROUP_BRIEF_RULE)
-    return { installation, settings, registry, group, row, policy: settingsPolicy(settings, registry) }
+    if (group) {
+      const brief = settings.policy.rules.find(rule => rule.id === GROUP_BRIEF_RULE.id)
+      if (!brief) settings.policy.rules.push({ ...GROUP_BRIEF_RULE })
+      else if (brief.instruction === LEGACY_GROUP_BRIEF_INSTRUCTION) brief.instruction = GROUP_BRIEF_RULE.instruction
+    }
+    return { installation, settings, registry, group, row, contextRevision: row.value.contextRevision ?? row.value.revision,
+      policy: settingsPolicy(settings, registry) }
   }
   async user(tx: StateTransaction, actor: string, operator = false) {
     const config = await this.configuration(tx)
@@ -119,11 +124,15 @@ export class ProductAccess {
   async artifact(tx: StateTransaction, actor: string, subject: string, operation: 'read' | 'publish' | 'gc', version?: ArtifactManifest) {
     if (operation === 'gc') { await this.user(tx, actor, true); return }
     await this.ticket(tx, actor, subject)
-    for (const ref of version?.sources ?? []) {
+    if (version) await this.artifactSources(tx, actor, version)
+  }
+  /** Use after authorizing the artifact's task in the same transaction. */
+  async artifactSources(tx: StateTransaction, actor: string, version: ArtifactManifest) {
+    for (const ref of version.sources ?? []) {
       const trigger = (await tx.get<Trigger>('trigger', ref.triggerId))?.value
       if (!trigger) throw new AccessDenied('Artifact source is unavailable')
       await this.source(tx, actor, trigger)
-      if ((version?.sourceHash === 'text-v1' ? bytesHash(Buffer.from(trigger.text)) : hash(trigger)) !== ref.hash) throw new AccessDenied('Artifact source version has changed')
+      if ((version.sourceHash === 'text-v1' ? bytesHash(Buffer.from(trigger.text)) : hash(trigger)) !== ref.hash) throw new AccessDenied('Artifact source version has changed')
     }
   }
   authorize = async (tx: StateTransaction, command: CommandContext) => {

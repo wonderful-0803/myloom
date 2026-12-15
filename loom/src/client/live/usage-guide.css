@@ -1,0 +1,44 @@
+.lv-guide-coach {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 14px 20px;
+  padding: 16px 20px;
+  border: 1px solid color-mix(in srgb, var(--lv-accent) 28%, var(--lv-line));
+  border-radius: 14px;
+  background: var(--lv-wash);
+}
+.lv-guide-copy { flex: 1 1 340px; min-width: 0; display: grid; gap: 5px; }
+.lv-guide-index { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; color: var(--lv-accent-text); font-size: 12px; font-weight: 650; }
+.lv-guide-index > span:last-child { padding-inline-start: 10px; border-inline-start: 1px solid var(--lv-line-strong); font-variant-numeric: tabular-nums; }
+.lv-guide-coach h2 { font-size: 17px; line-height: 1.4; }
+.lv-guide-coach p { color: var(--lv-soft); }
+.lv-guide-actions, .lv-guide-saved, .lv-guide-report, .lv-guide-connection { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
+.lv-guide-actions { margin-inline-start: auto; }
+.lv-guide-actions .lv-btn { border-radius: 8px; }
+.lv-guide-saved > span:last-child { flex-basis: 100%; color: var(--lv-muted); font-size: 13px; }
+.lv-guide-report > span { color: var(--lv-muted); font-variant-numeric: tabular-nums; }
+.lv-guide-automation { max-width: 680px; }
+
+.lv-shell[data-guide-step] .is-guide-target,
+.lv-shell[data-guide-step="inbox"] .lv-system-menu > summary,
+.lv-shell[data-guide-step="delegations"] .lv-system-menu > summary,
+.lv-shell[data-guide-step="settings"] :is(.lv-rail-settings, .lv-search-trigger),
+.lv-shell.is-collapsed[data-guide-step="workspaces"] .lv-shell-bar .lv-rail-toggle,
+.lv-shell.is-collapsed[data-guide-step="inbox"] .lv-shell-bar .lv-rail-toggle,
+.lv-shell.is-collapsed[data-guide-step="delegations"] .lv-shell-bar .lv-rail-toggle {
+  box-shadow: inset 0 0 0 1px var(--lv-accent);
+  border-radius: 8px;
+}
+.lv-shell[data-guide-step] :is(.lv-rail-toggle, .lv-rail .lv-icon-btn) { min-height: 40px; }
+.lv-guide-welcome .lv-sheet-foot { justify-content: flex-end; }
+.lv-guide-welcome .lv-tour { display: grid; gap: 6px; }
+.lv-guide-welcome.is-dialog { max-height: calc(100dvh - 28px); }
+
+@media (max-width: 720px) {
+  .lv-guide-coach { padding: 14px; }
+  .lv-shell[data-guide-step] .lv-guide-actions button, .lv-guide-welcome .lv-sheet-foot button { min-height: 44px; }
+  .lv-shell[data-guide-step] :is(.lv-rail-toggle, .lv-rail .lv-icon-btn, .lv-system-menu summary, .lv-system-options button) { min-height: 44px; }
+  .lv-shell[data-guide-step] .lv-rail .lv-icon-btn { min-width: 44px; }
+}

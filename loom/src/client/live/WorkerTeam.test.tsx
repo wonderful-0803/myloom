@@ -14,29 +14,31 @@ it('links a busy specialist to its original task and removes finished work from 
   const show = (items: typeof task[]) => act(async () => root.render(<WorkspaceContext.Provider value={{
     data: { workerTeam: [writing, meeting], tasks: items, paused: false }, openTask,
   } as unknown as Workspace}><WorkerTeam /></WorkspaceContext.Provider>));
+  const dialog = () => document.querySelector<HTMLElement>('[role=dialog]');
+  const open = () => act(async () => host.querySelector<HTMLButtonElement>('.lv-team-trigger')!.click());
   try {
     await show([task, { ...task, id: 't0', title: '过去的工作', status: 'ended' }]);
-    expect(host.textContent).toContain('执行中');
-    expect(host.textContent).not.toContain('过去的工作');
-    const worker = host.querySelector<HTMLButtonElement>('.lv-worker-person')!;
-    const tip = document.getElementById(worker.getAttribute('aria-describedby')!)!;
-    expect(worker.textContent).toContain('阿墨');
-    expect(worker.querySelector('img')?.src).toContain('writing');
-    expect(tip.textContent).toContain('Word');
-    expect(tip.hidden).toBe(true);
-    await act(async () => worker.click());
-    expect(tip.hidden).toBe(false);
-    await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
-    expect(tip.hidden).toBe(true);
+    await open();
+    expect(dialog()?.querySelector('h2')?.textContent).toBe('2 位专职助手');
+    const rows = [...dialog()!.querySelectorAll('.lv-worker-row')];
+    expect(rows.map(row => row.querySelector('strong')?.textContent)).toEqual(['阿墨 · 文案写作', '回声 · 录音纪要']);
+    expect(rows.map(row => row.querySelector('.lv-pill')?.textContent)).toEqual(['执行中', '待命']);
+    expect(rows[0].querySelector('img')?.src).toContain('writing');
+    expect(rows[0].querySelector('p')?.textContent).toContain('Word');
+    expect(dialog()?.textContent).not.toContain('过去的工作');
     expect(openTask).not.toHaveBeenCalled();
-    const jobs = host.querySelector<HTMLDetailsElement>('.lv-worker-jobs')!;
+    const jobs = dialog()!.querySelector<HTMLDetailsElement>('.lv-worker-jobs')!;
     expect(jobs.open).toBe(false);
     await act(async () => jobs.querySelector('summary')!.click());
-    await act(async () => host.querySelector<HTMLButtonElement>('.lv-worker-task')!.click());
+    await act(async () => jobs.querySelector<HTMLButtonElement>('.lv-worker-task')!.click());
     expect(openTask).toHaveBeenCalledWith('t1');
+    expect(dialog()).toBeNull();
     await show([{ ...task, control: { mode: 'human' } }]);
-    expect(host.textContent).not.toContain('执行中');
+    await open();
+    expect(dialog()?.querySelector('.lv-worker-row .lv-pill')?.textContent).toBe('本人已接管');
     await show([]);
-    expect(host.textContent?.match(/空闲/g)).toHaveLength(2);
+    expect(dialog()?.textContent?.match(/待命/g)).toHaveLength(2);
+    await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    expect(dialog()).toBeNull();
   } finally { await act(async () => root.unmount()); host.remove(); }
 });

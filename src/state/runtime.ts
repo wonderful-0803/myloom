@@ -31,6 +31,7 @@ export interface AsyncRuntimeOptions extends Omit<AsyncOrchestratorOptions, 'wak
   stop(request: StopRequest, context: JobContext): Promise<JobResult>
   delivery: DeliveryTransport
   concurrency?: number; ttlMs?: number; pollMs?: number
+  codexWorker?: boolean
   health?: HealthEntry
   lanes?: readonly JobLane[]
 }
@@ -61,6 +62,8 @@ export class AsyncTaskRuntime {
         { kinds: ['policy.changed'], concurrency: 1, pool: { name: 'policy-changes', limit: 1 }, handle: async ctx => { await ctx.assertCurrent(); await this.app.policyChanged(this.jobIdentity(ctx, 'refresh'), ctx.claim.value as { from: string; to: string; effects: [string, PolicyEffect][] }); return { state: 'done' } } },
         { kinds: ['domain.assess'], concurrency: 1, pool: { name: 'assessors', limit: 1 }, handle: ctx => this.assess(ctx) },
         { kinds: ['domain.launch', 'domain.input'], concurrency, pool: { name: 'workers', limit: concurrency }, handle: ctx => this.work(ctx) },
+        ...(options.codexWorker ? [{ kinds: ['codex-worker.launch', 'codex-worker.input'], concurrency: 1, retryOnShutdown: true,
+          pool: { name: 'codex-workers', limit: 1 }, handle: (ctx: JobContext) => this.work(ctx) }] : []),
         { kinds: ['domain.stop', 'control.stop'], concurrency: 2, pool: { name: 'stops', limit: 2 }, handle: ctx => this.stopWork(ctx) },
         { kinds: ['outbox.send'], concurrency: 1, pool: { name: 'deliveries', limit: 1 }, handle: async ctx => {
           await ctx.assertCurrent()
@@ -102,6 +105,7 @@ export class AsyncTaskRuntime {
   }
   private async work(ctx: JobContext): Promise<JobResult> {
     const { ticketId, assignmentId } = ctx.claim.value as { ticketId: string; assignmentId: string }
+    const kind = ctx.claim.kind.endsWith('.input') ? 'domain.input' as const : 'domain.launch' as const
     const read = async () => this.options.store.transaction(this.options.scope, async tx => {
       const authority = await this.options.authorize(tx, { ...this.jobIdentity(ctx, 'dispatch'), name: 'work', ticketId })
       const ticket = (await tx.get<Ticket>('ticket', ticketId))?.value
@@ -109,7 +113,7 @@ export class AsyncTaskRuntime {
       const fence = await control(tx, ticketId), assignment = ticket.assignments.at(-1)
       if (assignment?.id !== assignmentId || assignment.state === 'ended') return { state: 'obsolete' as const }
       if (!authority.policy().revalidate(ticket.mandate)) throw new StateConflict('Worker mandate revoked')
-      if (fence.value.mode !== 'agent' || authority.policy().paused || ctx.claim.kind === 'domain.input' && assignment.state === 'pending') return { state: 'wait' as const }
+      if (fence.value.mode !== 'agent' || authority.policy().paused || kind === 'domain.input' && assignment.state === 'pending') return { state: 'wait' as const }
       return { state: 'ready' as const, ticket, controlRevision: fence.value.revision }
     })
     await ctx.assertCurrent()
@@ -121,7 +125,7 @@ export class AsyncTaskRuntime {
       const current = await read()
       if (current.state !== 'ready' || current.controlRevision !== ready.controlRevision) throw new StateConflict('Worker authorization changed')
     } }
-    return this.options.work({ requestId: `${ctx.claim.kind}/${ctx.claim.key}/${ctx.claim.sequence}`, kind: ctx.claim.kind as WorkRequest['kind'],
+    return this.options.work({ requestId: `${ctx.claim.kind}/${ctx.claim.key}/${ctx.claim.sequence}`, kind,
       ticket: ready.ticket, assignmentId, controlRevision: ready.controlRevision }, guarded)
   }
   private async stopWork(ctx: JobContext): Promise<JobResult> {

@@ -3,7 +3,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 
 // Explicit client files and pinned library packages; never traverse private checkout data or runtime artifacts.
-const APP_FILES = ['main.cjs', 'preload.cjs', 'runtime.cjs', 'policy.cjs', 'platform.cjs', 'onboarding.cjs',
+const APP_FILES = ['main.cjs', 'preload.cjs', 'runtime.cjs', 'policy.cjs', 'platform.cjs', 'onboarding.cjs', 'personal-agent.cjs',
   'native-windows.cjs', 'windows-service.cjs', 'commands.cjs', 'private-files.cjs', 'credentials.cjs', 'windows-smoke.cjs', 'smoke.cjs', 'setup-smoke.cjs', 'macos-smoke.cjs', 'ui/index.html', 'ui/shell.css', 'ui/shell.js', 'ui/onboarding.js', 'ui/onboarding.css']
 const RUNTIME_PACKAGES = { yaml: require('../package.json').dependencies.yaml }
 function stageRuntimePackages(destination) {

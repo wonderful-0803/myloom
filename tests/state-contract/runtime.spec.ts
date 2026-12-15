@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout } from 'node:timers/promises'
 import { afterEach, describe, expect, it } from 'vitest'
-import { AsyncTaskRuntime, ConsumerStopping, control, DeliveryPending, DurableConsumer, DurableOutbox, PostgresStateStore, SqliteStateStore, StateConflict } from '../../src/state/index.ts'
+import { AsyncTaskRuntime, ConsumerStopping, control, DeliveryPending, DurableConsumer, DurableOutbox, enqueueDelivery, ensureControl, PostgresStateStore, SqliteStateStore, StateConflict } from '../../src/state/index.ts'
 import type { AsyncRuntimeOptions, CommandAuthority, DeliveryIntent, JobContext, StateStore } from '../../src/state/index.ts'
 import type { Policy, Ticket } from '../../src/core/index.ts'
 import { feishuTrigger } from '../../src/sources/feishu-trigger.ts'
@@ -76,6 +77,15 @@ for (const kind of ['sqlite', 'postgres'] as const) (kind === 'postgres' && !url
     } }] }); consumers.push(recovered)
     await recovered.idle(); expect(calls).toBe(2)
     expect(await restored.transaction(f.scope, tx => tx.jobs.list())).toEqual([])
+  })
+  it('dispatches newly claimed work outside the context of the task that wakes it', async () => {
+    const f = await fixture(), caller = new AsyncLocalStorage<string>(), observed: (string | undefined)[] = []
+    await f.store.transaction(f.scope, tx => tx.jobs.enqueue('work', 'next', {}))
+    const consumer = new DurableConsumer({ ...f, lanes: [{ kinds: ['work'], concurrency: 1, pool: { name: 'workers', limit: 1 }, handle: async () => {
+      observed.push(caller.getStore()); return { state: 'done' }
+    } }] }); consumers.push(consumer)
+    await caller.run('previous worker session', () => consumer.idle())
+    expect(observed).toEqual([undefined])
   })
   it('renews a long handler and retains its slot after supersession/abort until the handler actually settles', async () => {
     const f = await fixture(), begun = deferred(), release = deferred(); let context!: JobContext
@@ -225,5 +235,50 @@ for (const kind of ['sqlite', 'postgres'] as const) (kind === 'postgres' && !url
     await expect(outbox.deliver(reply.id)).rejects.toBeInstanceOf(DeliveryPending)
     expect(sends).toBe(1)
     expect((await f.store.transaction(f.scope, tx => tx.get<DeliveryIntent>('outbox', reply.id)))?.value.status).toBe('pending')
+  })
+
+  it.each([false, true])('unblocks paused delivery in order (previously held: %s)', async legacy => {
+    const f = await taskFixture(), sent: string[] = []
+    const runtime = new AsyncTaskRuntime({ ...f, actorId: 'owner',
+      assess: async () => ({ kind: 'ignore', reason: 'fixture' }),
+      work: async () => ({ state: 'done' }), stop: async () => ({ state: 'done' }),
+      delivery: { authorize: async tx => { await f.authorize(tx, { id: 'send', userId: 'owner', name: 'delivery' }) },
+        send: async message => { sent.push(message.id); return `receipt-${message.id}` } },
+    })
+    consumers.push(runtime)
+    const channel = { source: 'feishu', thread: 'topic-a', address: { messageId: 'fictional' } }
+    const enqueue = async (id: string, thread = channel.thread) => f.store.transaction(f.scope, tx =>
+      enqueueDelivery(tx, { id, ticketId: 'task', channel: { ...channel, thread }, text: 'Fictional', kind: 'notice' }))
+    await f.store.transaction(f.scope, async tx => {
+      await ensureControl(tx, 'task')
+      await tx.put('settings', 'current', { settings: { paused: true } }, 0)
+    })
+    await enqueue('first')
+    if (legacy) {
+      await f.store.transaction(f.scope, async tx => {
+        const claim = (await tx.jobs.claim('previous-runtime', 10_000, ['outbox.send']))!
+        await tx.jobs.hold(claim, 'Handler failed; reconcile external receipts before retrying')
+      })
+    }
+    await runtime.consumer.idle()
+    expect(sent).toEqual([])
+    await f.store.transaction(f.scope, tx => tx.put('settings', 'current', { settings: { paused: false } }, 1))
+    await enqueue('second')
+    await enqueue('elsewhere', 'topic-b')
+    if (legacy) {
+      const evidence = 'Verified the old queued delivery never entered a send attempt'
+      await expect(runtime.outbox.reconcile('first', 'owner', evidence, 'sent', 'fictional')).rejects.toBeInstanceOf(StateConflict)
+      await runtime.outbox.reconcile('first', 'owner', evidence, 'dropped')
+    }
+    await expect.poll(async () => {
+      await runtime.consumer.idle()
+      return sent.filter(id => id !== 'elsewhere')
+    }, { timeout: 2000 }).toEqual(legacy ? ['second'] : ['first', 'second'])
+    expect(sent.filter(id => id === 'elsewhere')).toEqual(['elsewhere'])
+    await f.store.transaction(f.scope, async tx => {
+      expect((await tx.get<DeliveryIntent>('outbox', 'first'))?.value.status).toBe(legacy ? 'dropped' : 'sent')
+      expect((await tx.get<DeliveryIntent>('outbox', 'second'))?.value).toMatchObject({ status: 'sent', receipt: 'receipt-second' })
+      expect(await tx.jobs.list()).toEqual([])
+    })
   })
 })

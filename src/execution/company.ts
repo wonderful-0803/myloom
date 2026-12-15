@@ -7,6 +7,7 @@ import { ExecutionRouter, RunnerOffline, type RemoteAuthority, type RemoteTransp
 import type { Capability, RemoteCancel, RemoteQuery, RemoteRequest } from './protocol.ts'
 import { hash } from '../state/hash.ts'
 import type { DeviceGateway, DeviceRecord } from './gateway.ts'
+import type { Ticket, Trigger } from '../core/index.ts'
 
 export interface RemoteExecutionProfile {
   environmentId: string
@@ -22,6 +23,18 @@ export interface CompanyRemoteExecutionOptions {
   scope: StateScope
   access: ProductAccess
   profile: RemoteExecutionProfile
+}
+
+/** Router output and a provisioned device alone cannot grant device access. */
+export function requestsRunner(ticket: Ticket, trigger?: Trigger): boolean {
+  if (!trigger?.human || trigger.actor.id !== ticket.mandate.actor.id) return false
+  const device = /(?:我(?:的(?:个人)?|这台)?(?:电脑|设备|机器|开发机)|(?:从|在)个人设备|(?:本机|本地).{0,12}(?:文件|目录|日志|工作区|仓库)|已配对的?\s*Runner|Runner\s*(?:上|里的|的工作区)|\bmy (?:computer|PC|laptop|workstation)\b|\bpaired runner\b)/iu
+  const read = /(?:读取|读一下|读出|读我|查看|查找|搜索|列出|检索|打开|(?:帮我|请)读|\b(?:read|inspect|search|list|open|check)\b)/iu
+  return trigger.text.split(/[\n。；;！？!?]/u).some(part => {
+    const clause = part.trim()
+    return clause.length <= 240 && device.test(clause) && read.test(clause)
+      && !/(?:不要|不用|无需|不必|不需要|不能|禁止|切勿|\b(?:do not|don't|never|without)\b)/iu.test(clause)
+  })
 }
 
 function requestTtl(profile: RemoteExecutionProfile): number {

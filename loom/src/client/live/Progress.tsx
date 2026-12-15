@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import type { LoomProgress, LoomTask } from '../../../../src/app/loom-types';
+import { frequencyNames } from '../../../../src/work-frequency';
 import { startLiveSync } from '../live-sync';
 import { duration, enc, message, when } from './api';
 import { useWorkspaceRequest } from './context';
@@ -28,6 +29,11 @@ export function Progress({ task }: { task: LoomTask }) {
   const shown = all ? events : events.slice(0, 20);
   const since = info.currentSince ? duration(Date.now() - Date.parse(info.currentSince)) : '';
   return <div className="lv-progress">
+    {info.workSignal && <details className="lv-signal-evidence">
+      <summary><strong>本次主动介入</strong> · {info.workSignal.reason}</summary>
+      <p className="lv-fine">接单时的工作频率 · {frequencyNames[info.workSignal.frequency]}</p>
+      {info.workSignal.evidence.map((item, index) => <blockquote key={item.id + index}>{item.quote}</blockquote>)}
+    </details>}
     <div className="lv-now" role="status">
       <i className={'lv-dot' + (info.phase === 'completed' ? ' is-done' : ' is-live')} />
       <div>
@@ -42,8 +48,9 @@ export function Progress({ task }: { task: LoomTask }) {
     {info.unavailable && <p className="lv-note">{info.unavailable}</p>}
     {info.control.mode !== 'agent' && <div className="lv-handover">
       <strong>{info.control.mode === 'human' ? '控制权在你手里' : info.control.mode === 'taking_over' ? '正在完成接管' : info.control.mode === 'paused' ? '任务保持暂停' : '正在安全停止'}</strong>
-      <p>{info.control.mode === 'human' ? '助手不会自行推进。改完报告后点“交还助手”，它会读取你的修改再继续。'
+      <p>{info.control.mode === 'human' ? '助手已停止推进，任务操作在上方。'
         : info.control.mode === 'paused' ? '新消息和服务重启都不会解除暂停，点“继续”才恢复。'
+          : info.control.detail ? info.control.detail
           : info.control.pending.some(op => op.unknown) ? '有操作结果待核查，暂不能确认移交完成；已发生的外部动作不会自动撤回。'
             : '已阻止新的受管操作，正在等待在途工具与后台作业停止。'}</p>
       {info.control.pending.length > 0 && <ul>{info.control.pending.map(op =>

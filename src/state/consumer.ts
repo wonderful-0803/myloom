@@ -1,4 +1,5 @@
 /** Database-backed consumers. Handlers perform external I/O outside state transactions. */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import type { JobClaim, JobPool, StateScope, StateStore } from './ports.ts'
 import { validateScope } from './ports.ts'
@@ -17,6 +18,8 @@ export interface JobLane {
   concurrency: number
   /** Every process consuming these kinds must use the same pool name and limit. */
   pool: JobPool
+  /** The lane rechecks persisted attempts and can resume safely after an orderly consumer stop. */
+  retryOnShutdown?: boolean
   handle(context: JobContext): Promise<JobResult>
 }
 export interface ConsumerOptions {
@@ -30,6 +33,8 @@ export class DurableConsumer {
   private readonly options: ConsumerOptions
   private readonly owner: string
   private readonly ttl: number
+  // A worker may enqueue another job while its native Session lease is active.
+  private readonly inConsumerContext = AsyncLocalStorage.snapshot()
   private readonly running = new Map<JobLane, Set<Promise<void>>>()
   private readonly controllers = new Set<AbortController>()
   private pumping?: Promise<void>
@@ -56,10 +61,10 @@ export class DurableConsumer {
   kick(): void {
     if (this.stopped) return
     if (this.pumping) { this.again = true; return }
-    this.pumping = this.pump().catch(() => this.problem('claim')).finally(() => {
+    this.pumping = this.inConsumerContext(() => this.pump().catch(() => this.problem('claim')).finally(() => {
       this.pumping = undefined
       if (this.again) { this.again = false; this.kick() }
-    })
+    }))
   }
   /** Wait for currently runnable work. Held and future-due jobs remain durable. */
   async idle(): Promise<void> {
@@ -123,8 +128,12 @@ export class DurableConsumer {
         || result.state === 'retry' && (!Number.isSafeInteger(result.delayMs) || result.delayMs < 0 || result.delayMs > 86_400_000)
         || result.state === 'hold' && (typeof result.reason !== 'string' || !result.reason.trim() || result.reason.length > 2048)) throw new Error('Invalid handler result')
     } catch {
-      this.problem('handler', initial)
-      result = { state: 'hold', reason: 'Handler failed; reconcile external receipts before retrying' }
+      if (lane.retryOnShutdown && controller.signal.reason instanceof ConsumerStopping) {
+        result = { state: 'retry', delayMs: 0 }
+      } else {
+        this.problem('handler', initial)
+        result = { state: 'hold', reason: 'Handler failed; reconcile external receipts before retrying' }
+      }
     } finally {
       finished = true; clearTimeout(timer)
       await renewal.catch(() => {})

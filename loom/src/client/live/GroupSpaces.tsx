@@ -1,15 +1,18 @@
 import { requestId as newRequestId } from './request-id';
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
+import { Icon } from '../components/Icon';
+import { startLiveSync } from '../live-sync';
 import { api, enc, message, modeName } from './api';
+import type { GroupDirectory as Directory } from './catalog';
 import { GroupPicker } from './GroupPicker';
 import { GroupModeHelp } from './UsageGuide';
+import { WorkspaceSwitcher } from './WorkspaceSwitcher';
 import { Pill, Sheet } from './ui';
 
-type Group = { spaceId: string; chatId: string; name: string; enabled: boolean; mode: 'observe' | 'auto' | 'off'; revision: number; state: string; canManage: boolean };
-type Directory = { groups: Group[]; canManage: boolean; maxGroups: number; operator: string };
+type Group = Directory['groups'][number];
 type Member = { id: string; name?: string };
 export const groupSpacesEnabled = () => document.querySelector('meta[name="loom-multiple-groups"]') !== null;
-const stateNames: Record<string, string> = { ready: '监听就绪', starting: '正在连接', paused: '已停用', error: '需要检查' };
+const stateNames: Record<string, string> = { ready: '已接入', starting: '正在连接', paused: '已停用', error: '需要检查' };
 
 export function WorkspaceGlyph() {
   return <span className="lv-workspace-glyph" aria-hidden="true">
@@ -62,7 +65,7 @@ export function RegisterGroup(props: RegisterProps) {
           disabled={!!busy} checked={option === mode} onChange={() => { setMode(option); setRequestId(newRequestId()); }} />{modeName[option]}</label>)}
       </div>
     </div>
-    {!practice && <p className="lv-fine">接入后可在新工作空间的「最近消息」里按时间段补读群历史。</p>}
+    {!practice && <p className="lv-fine">接入后可从「Friday 工作台 → 补读入群前历史」选择时间范围。</p>}
     {!practice && <details className="lv-access-options"><summary>任务授权成员 <span>{members.length === 1 ? '仅自己' : members.length + ' 人'}</span></summary>
       <p>这些成员可以 @ Friday 直接派工，也可查看、暂停和接管本群任务。任何群成员的工作信号都可按本群自主处理规则识别。工作空间管理员可以调整名单。</p>
       {verified ? <fieldset className="lv-checks"><legend className="lv-sr">选择任务授权成员</legend>{verified.members.map(person =>
@@ -79,9 +82,14 @@ export function RegisterGroup(props: RegisterProps) {
   </form>;
 }
 
-export function GroupSpaces({ onboarding = false, visible = true }: { onboarding?: boolean; visible?: boolean } = {}) {
-  const [directory, setDirectory] = useState<Directory | null>(null);
-  const [readError, setReadError] = useState(''), [actionError, setActionError] = useState('');
+type DirectorySource = { directory?: Directory; error: string; refresh: () => Promise<void> };
+export function GroupSpaces({ onboarding = false, visible = true, rail = false, source }: {
+  onboarding?: boolean; visible?: boolean; rail?: boolean; source?: DirectorySource;
+} = {}) {
+  const [local, setLocal] = useState<Directory>();
+  const [localError, setLocalError] = useState(''), [actionError, setActionError] = useState('');
+  const directory = source ? source.directory : local, readError = source ? source.error : localError;
+  const external = !!source, sync = useRef<ReturnType<typeof startLiveSync>>();
   const [manage, setManage] = useState(onboarding), [busy, setBusy] = useState(false);
   const selected = new URLSearchParams(location.search).get('workspace');
   function switchTo(spaceId: string) {
@@ -94,35 +102,30 @@ export function GroupSpaces({ onboarding = false, visible = true }: { onboarding
   }
   useEffect(() => {
     // Unscoped bookmarks still need the default authorized workspace, even on another page.
-    if (!groupSpacesEnabled() || (!visible && selected)) return;
-    const controller = new AbortController();
-    let polling = false;
-    async function refresh() {
-      if (polling) return;
-      polling = true;
-      try {
-        const next = await api<Directory>('/workspaces','GET',undefined,controller.signal);
-        if (controller.signal.aborted) return;
-        setDirectory(next); setReadError('');
-        if (!onboarding && !selected && next.groups[0]) {
-          const url = new URL(location.href); url.searchParams.set('workspace', next.groups[0].spaceId);
-          history.replaceState(null, '', url);
-          window.dispatchEvent(new PopStateEvent('popstate'));
-        }
-      } catch (cause) { if (!controller.signal.aborted) setReadError(message(cause)); }
-      finally { polling = false; }
-    }
-    void refresh();
-    const timer = setInterval(() => { if (!document.hidden) void refresh(); }, 5000);
-    return () => { clearInterval(timer); controller.abort(); };
-  }, [onboarding, selected, visible]);
+    if (external || !groupSpacesEnabled() || (!visible && selected)) return;
+    setLocal(undefined); setLocalError('');
+    const live = startLiveSync({
+      load: signal => api<Directory>('/workspaces', 'GET', undefined, signal),
+      value: next => { setLocal(next); setLocalError(''); },
+      error: cause => { setLocal(undefined); setLocalError(message(cause)); },
+      interval: 5000,
+    });
+    sync.current = live;
+    return () => { sync.current = undefined; live.stop(); };
+  }, [external, selected, visible]);
+  useEffect(() => {
+    if (onboarding || selected || !directory?.groups[0]) return;
+    const url = new URL(location.href); url.searchParams.set('workspace', directory.groups[0].spaceId);
+    history.replaceState(null, '', url);
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  }, [directory, onboarding, selected]);
   if (!groupSpacesEnabled() || !visible) return null;
   async function update(group: Group, retry: boolean) {
     setBusy(true); setActionError('');
     try {
       if (retry) await api(`/workspaces/${enc(group.spaceId)}/retry`, 'POST', {});
       else await api(`/workspace/source?workspace=${enc(group.spaceId)}`, 'PUT', { enabled: !group.enabled, revision: group.revision });
-      setDirectory(await api<Directory>('/workspaces'));
+      await (source ? source.refresh() : sync.current?.refresh(true));
     } catch (cause) { setActionError(message(cause)); }
     finally { setBusy(false); }
   }
@@ -132,22 +135,23 @@ export function GroupSpaces({ onboarding = false, visible = true }: { onboarding
       {directory.groups.length > 0 && <details className="lv-registered"><summary>已接入的群 <span>{directory.groups.length}</span></summary>
         {directory.groups.map(g => <div className="lv-actions" key={g.spaceId}><strong>{g.name}</strong><span>{stateNames[g.state] ?? g.state}</span>
           {g.canManage && g.state === 'error' && <button className="lv-btn" disabled={busy} onClick={() => void update(g, true)}>重试接入</button>}
-          {g.canManage && <button className="lv-btn" disabled={busy || g.revision === 0} onClick={() => void update(g, false)}>{g.enabled ? '停用本群监听' : '恢复本群监听'}</button>}
+          {g.canManage && <button className="lv-btn" disabled={busy || g.revision === 0} onClick={() => void update(g, false)}>{g.enabled ? '停用群接入' : '恢复群接入'}</button>}
         </div>)}
         {actionError && <p role="alert" className="lv-error">{actionError}</p>}
       </details>}
     </div>;
-  return <section className="lv-group-spaces" aria-label="群工作空间">
+  return <section className={'lv-group-spaces' + (rail ? ' is-rail' : '')} aria-label="群工作空间">
     {!onboarding && <div className="lv-workspace-context">
-      <WorkspaceGlyph />
-      <label className="lv-workspace-scope"><span>当前工作空间</span>
-        <select className="lv-input" aria-label="切换群工作空间" value={selected ?? ''} disabled={busy || !directory?.groups.length} onChange={e => { if (e.target.value) switchTo(e.target.value); }}>
-          {!current && <option value="" disabled>选择工作群</option>}
-          {directory?.groups.map(g => <option key={g.spaceId} value={g.spaceId}>{g.name}</option>)}
-        </select>
-      </label>
-      {current && <div className="lv-workspace-listener"><Pill tone={current.state === 'ready' ? 'done' : current.state === 'error' ? 'attn' : 'off'}>{stateNames[current.state] ?? current.state}</Pill></div>}
-      {directory?.canManage && <button className="lv-btn lv-workspace-manage" type="button" aria-haspopup="dialog" onClick={() => setManage(true)}>管理接入群</button>}
+      {!rail && <WorkspaceGlyph />}
+      <div className="lv-workspace-scope">{!rail && <span>当前工作空间</span>}
+        <WorkspaceSwitcher groups={directory?.groups ?? []} selected={selected}
+          disabled={busy || !directory?.groups.length} onSelect={switchTo} badge={rail} />
+      </div>
+      {current && !rail && <div className="lv-workspace-listener"><Pill tone={current.state === 'ready' ? 'done' : current.state === 'error' ? 'attn' : 'off'}>{stateNames[current.state] ?? current.state}</Pill></div>}
+      {directory?.canManage && <button className={rail ? 'lv-icon-btn lv-rail-add' : 'lv-btn lv-action-control lv-workspace-manage'} type="button"
+        title="管理接入群" aria-label="管理接入群" aria-haspopup="dialog" onClick={() => setManage(true)}>
+        <Icon name={rail ? 'plus' : 'settings'} size={16} />{!rail && '管理接入群'}
+      </button>}
     </div>}
     {onboarding ? management : management && <Sheet title="管理接入群" className="lv-group-manager-sheet" onClose={() => setManage(false)}>{management}</Sheet>}
     {!directory && !readError && <p role="status">正在读取工作空间…</p>}

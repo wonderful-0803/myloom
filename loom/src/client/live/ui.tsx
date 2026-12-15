@@ -2,39 +2,65 @@ import React, { useEffect, useId, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import type { Tone } from './api';
 
+type SheetLayer = { element: HTMLElement; previousFocus: HTMLElement | null };
+const sheetLayers: SheetLayer[] = [];
+let originalOverflow = '';
+
 /** Side drawer (details) or centred dialog (forms, confirmations), with focus trap and Escape to close. */
-export function Sheet({ title, eyebrow, kind = 'drawer', className = '', onClose, actions, children }: {
-  title: string; eyebrow?: React.ReactNode; kind?: 'drawer' | 'dialog'; className?: string; onClose: () => void; actions?: React.ReactNode; children: React.ReactNode;
+export function Sheet({ title, eyebrow, kind = 'drawer', className = '', hideHeader, initialFocus, onClose, actions, children }: {
+  title: string; eyebrow?: React.ReactNode; kind?: 'drawer' | 'dialog' | 'search'; className?: string;
+  hideHeader?: boolean; initialFocus?: React.RefObject<HTMLElement>; onClose: () => void; actions?: React.ReactNode; children: React.ReactNode;
 }) {
   const ref = useRef<HTMLDivElement>(null), close = useRef(onClose), titleId = useId();
   close.current = onClose;
   useEffect(() => {
-    const previous = document.activeElement as HTMLElement | null, overflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    ref.current?.focus();
+    const element = ref.current!;
+    const layer = { element, previousFocus: document.activeElement instanceof HTMLElement ? document.activeElement : null };
+    if (!sheetLayers.length) {
+      originalOverflow = document.body.style.overflow;
+      document.body.style.overflow = 'hidden';
+    }
+    sheetLayers.push(layer);
+    (initialFocus?.current ?? element).focus();
     const keydown = (event: KeyboardEvent) => {
+      if (sheetLayers.at(-1) !== layer || event.defaultPrevented || event.isComposing) return;
       if (event.key === 'Escape') { event.preventDefault(); close.current(); return; }
       if (event.key !== 'Tab') return;
-      const nodes = Array.from(ref.current?.querySelectorAll<HTMLElement>('button:not(:disabled),input:not(:disabled),select:not(:disabled),textarea:not(:disabled),a[href],summary') ?? [])
+      const nodes = Array.from(element.querySelectorAll<HTMLElement>('button:not(:disabled),input:not(:disabled),select:not(:disabled),textarea:not(:disabled),a[href],summary'))
         .filter(node => node.getClientRects().length > 0);
       if (!nodes.length) { event.preventDefault(); return; }
       const first = nodes[0], last = nodes[nodes.length - 1];
-      if (!ref.current?.contains(document.activeElement)) { event.preventDefault(); (event.shiftKey ? last : first).focus(); return; }
-      if (event.shiftKey && (document.activeElement === first || document.activeElement === ref.current)) { event.preventDefault(); last.focus(); }
+      if (!element.contains(document.activeElement)) { event.preventDefault(); (event.shiftKey ? last : first).focus(); return; }
+      if (event.shiftKey && (document.activeElement === first || document.activeElement === element)) { event.preventDefault(); last.focus(); }
       else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
     };
     document.addEventListener('keydown', keydown);
-    return () => { document.body.style.overflow = overflow; document.removeEventListener('keydown', keydown); previous?.focus(); };
+    return () => {
+      document.removeEventListener('keydown', keydown);
+      const index = sheetLayers.indexOf(layer);
+      const above = sheetLayers[index + 1];
+      sheetLayers.splice(index, 1);
+      if (above) {
+        if (element.contains(above.previousFocus)) above.previousFocus = layer.previousFocus;
+        return;
+      }
+      const top = sheetLayers.at(-1);
+      if (!top) document.body.style.overflow = originalOverflow;
+      const previous = layer.previousFocus;
+      if (previous?.isConnected && (!top || top.element.contains(previous))) previous.focus();
+      else top?.element.focus();
+    };
   }, []);
   return createPortal(
     <div className={'lv-scrim is-' + kind} onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}>
-      <div ref={ref} className={'lv-sheet is-' + kind + (className ? ' ' + className : '')} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1}>
-        <header className="lv-sheet-head">
+      <div ref={ref} className={'lv-sheet is-' + kind + (className ? ' ' + className : '')} role="dialog" aria-modal="true"
+        aria-label={hideHeader ? title : undefined} aria-labelledby={hideHeader ? undefined : titleId} tabIndex={-1}>
+        {!hideHeader && <header className="lv-sheet-head">
           <div>{eyebrow && <span className="lv-eyebrow">{eyebrow}</span>}<h2 id={titleId}>{title}</h2></div>
           <button type="button" className="lv-icon-btn" aria-label="关闭" onClick={onClose}>
             <svg viewBox="0 0 24 24" width="18" height="18"><path d="m6 6 12 12M18 6 6 18" /></svg>
           </button>
-        </header>
+        </header>}
         <div className="lv-sheet-body">{children}</div>
         {actions && <footer className="lv-sheet-foot">{actions}</footer>}
       </div>

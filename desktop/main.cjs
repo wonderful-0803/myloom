@@ -13,12 +13,16 @@ process.env.PATH = platform.commandEnvironment().PATH
 
 app.setName('luxi-loom')
 const setupExperience = process.argv.includes('--setup-experience')
+const agentConnector = !setupExperience && (process.argv.includes('--personal-agent-connector')
+  || app.isPackaged && fs.existsSync(path.join(__dirname, 'personal-agent-config.json')))
 const setupSmoke = process.env.LOOM_DESKTOP_SETUP_SMOKE_DIR
 const macSmoke = process.env.LOOM_MACOS_SMOKE_DIR
 const windowsSmoke = process.env.LOOM_WINDOWS_SMOKE_DIR
-if (windowsSmoke && process.platform === 'win32') app.setPath('userData', path.join(path.resolve(windowsSmoke), 'preferences'))
+if (agentConnector) app.setPath('userData', process.platform === 'win32'
+  ? path.join(platform.dataHome(), 'luxi-loom-agent') : path.join(app.getPath('appData'), 'luxi-loom-agent'))
+else if (windowsSmoke && process.platform === 'win32') app.setPath('userData', path.join(path.resolve(windowsSmoke), 'preferences'))
 else if (setupExperience) app.setPath('userData', setupSmoke || macSmoke ? path.join(path.resolve(setupSmoke || macSmoke), 'preferences') : path.join(app.getPath('appData'), 'luxi-loom-first-run'))
-if (process.platform === 'win32') app.setAppUserModelId(setupExperience ? 'dev.luxi.loom.setup' : 'dev.luxi.loom')
+if (process.platform === 'win32') app.setAppUserModelId(agentConnector ? 'dev.luxi.loom.agent' : setupExperience ? 'dev.luxi.loom.setup' : 'dev.luxi.loom')
 // Ozone can initialize before main.cjs. Appending this switch here is too late on
 // Wayland hosts: Electron may report a visible window without a mapped X window.
 // The launcher supplies it at process startup; direct binary launches relaunch once.
@@ -32,6 +36,13 @@ app.enableSandbox()
 if (process.platform !== 'win32') app.disableHardwareAcceleration()
 if (!['linux', 'darwin', 'win32'].includes(process.platform)) { app.whenReady().then(() => { dialog.showErrorBox('Loom', '此版本支持 Linux、macOS 和 Windows。'); app.quit() }); return }
 if (!app.requestSingleInstanceLock()) { app.quit(); return }
+if (agentConnector) {
+  app.whenReady().then(() => require('./personal-agent.cjs').run()).catch(() => {
+    dialog.showErrorBox('Loom · 个人 Agent', '无法启动连接器。请检查公司工作台配置和安装包。')
+    app.quit()
+  })
+  return
+}
 
 let window, workspace, tray, trayMenu, trayState, runtime, onboarding, projectRootHint, quitting = false, timer, previous, statusOpen = false, refreshing = false, selectedPage = 'overview', requestedWorkspace = '', workspaceLoaded = false
 let preferences = { backendRoot: '', serviceURL: 'http://127.0.0.1:3082', notifications: false }
@@ -79,7 +90,8 @@ function publish() {
   syncWorkspace()
   if (tray) {
     tray.setToolTip(`Loom · ${runtime.state.message}`)
-    const signature = JSON.stringify([runtime.state.message, runtime.state.connected, runtime.busy])
+    const canStop = runtime.state.canStop === true && !runtime.busy
+    const signature = JSON.stringify([runtime.state.message, canStop])
     if (signature !== trayState) {
       trayState = signature
       trayMenu = Menu.buildFromTemplate([
@@ -89,7 +101,7 @@ function publish() {
         { label: '任务', click: () => show('tasks') }, { label: '交付物', click: () => show('deliverables') },
         { label: '连接与运行状态', click: showStatus },
         { type: 'separator' },
-        { label: '停止助手并退出…', enabled: runtime.state.connected && !runtime.busy, click: () => void stopAndQuit() },
+        { label: '停止助手并退出…', enabled: canStop, click: () => void stopAndQuit() },
         { label: '退出 Loom（助手继续运行）', click: () => { quitting = true; app.quit() } },
       ])
       tray.setContextMenu(trayMenu)

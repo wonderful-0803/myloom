@@ -30,7 +30,7 @@ it('shows source evidence, allows an administrator to correct and confirm deleti
   const dialog = () => document.querySelector('[role=dialog]')!;
   const button = (label: string) => [...document.querySelectorAll('button')].find(node => node.textContent === label);
   const click = (label: string) => act(async () => button(label)!.click());
-  const select = () => act(async () => dialog().querySelector<HTMLButtonElement>('.lv-row')!.click());
+  const select = () => act(async () => dialog().querySelector<HTMLButtonElement>('.lv-memory-row-title')!.click());
   try {
     await show(false);
     button('查看记忆')!.focus();

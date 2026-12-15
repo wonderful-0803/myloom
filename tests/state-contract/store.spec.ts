@@ -27,6 +27,25 @@ async function adapter(kind: 'sqlite' | 'postgres', path?: string): Promise<Stat
   stores.push(store); return store
 }
 for (const kind of ['sqlite', 'postgres'] as const) (kind === 'postgres' && !databaseUrl ? describe.skip : describe)(`async state contract: ${kind}`, () => {
+  it('refreshes the workbench when a local Agent changes state and ignores lease renewals', async () => {
+    const store = await adapter(kind), workspace = scope()
+    const version = () => store.transaction(workspace, tx => tx.workbenchState())
+    const before = await version()
+    await store.transaction(workspace, tx => tx.put('grant', 'codex-worker/selection', { enabled: true }, 0))
+    const selected = await version()
+    expect(selected).not.toEqual(before)
+    const id = 'codex-worker/work/fixture'
+    const changes = (phase: string, until: number, revision: number) =>
+      store.transaction(workspace, tx => tx.put('execution', id, { progress: { phase, until } }, revision, { active: true }))
+    const queued = await changes('queued', 100, 0)
+    const queuedVersion = await version()
+    expect(queuedVersion).not.toEqual(selected)
+    const running = await changes('running', 200, queued)
+    const runningVersion = await version()
+    expect(runningVersion).not.toEqual(queuedVersion)
+    await changes('running', 300, running)
+    expect(await version()).toEqual(runningVersion)
+  })
   it('awaits the complete callback, rolls back all repositories and rejects escaped transactions', async () => {
     const store = await adapter(kind), id = scope()
     let escaped!: StateTransaction

@@ -1,4 +1,6 @@
 /** Domain model of a proactive agent: the concepts and their invariants, independent of any source, policy, or executor. */
+import type { TaskNextStep } from '../task-next-step.ts'
+import type { PersonalAgent } from '../personal-agent.ts'
 import type { Reason } from './reasons.ts'
 
 /** Actor identity in the source's own vocabulary; Policy decides which actors may originate work on that Source. */
@@ -226,7 +228,7 @@ export interface Assignment {
   startedAt?: string
   endedAt?: string
   endedReason?: string
-  report?: { state: ReportState; summary: string; at: string }
+  report?: { state: ReportState; summary: string; at: string; nextStep?: TaskNextStep }
   /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */
   deliveredAt?: string
   /**
@@ -257,8 +259,15 @@ export type TicketInput =
   /** A human's message on one of its Threads resumed the ended ticket under its unchanged Mandate. */
   | { id: string; kind: 'resumed'; triggerId: string; at: string }
   | { id: string; kind: 'text'; text: string; at: string }
+  /** An authorized person's workbench supplement; only instruction is a task request, material is source data. */
+  | TaskMaterialInput
   /** A fact the main Session gave the ticket from other work: context, which asks for nothing and grants nothing. */
   | { id: string; kind: 'note'; text: string; at: string }
+
+export interface TaskMaterialInput {
+  kind: 'material'; id: string; at: string; actor: string
+  instruction?: string; material?: { text: string; name?: string }; url?: string
+}
 
 /**
  * How a Policy change bears on a ticket: the rules it was accepted under that changed, with their instruction now, or no
@@ -276,7 +285,7 @@ export type TicketEndBy = 'executor' | 'human'
 /** How a ticket ended: with its result, with its pull request merged or closed unmerged, with nothing to do, or stopped by a person. */
 export type TicketOutcome = 'completed' | 'merged' | 'closed' | 'dropped' | 'stopped'
 /** A question for a person; `triggerId` is the human message that raised it, whose conversation it goes back to. */
-export interface Attention { id: string; question: string; triggerId?: string }
+export interface Attention { id: string; question: string; triggerId?: string; requesterOnly?: true }
 /** Ticket aggregate: an authorized work item with its assignments, channels, thread bindings, and inputs. */
 export interface Ticket {
   id: string
@@ -289,6 +298,8 @@ export interface Ticket {
   ended?: { at: string; by: TicketEndBy; outcome: TicketOutcome; reason?: string }
   /** Open question for a person; cleared by the executor or when the ticket ends. */
   attention?: Attention
+  /** The first assignment waits for the original requester before it can launch. */
+  pendingClarification?: { acknowledgement?: string }
   assignments: Assignment[]
   inputs: TicketInput[]
   /** Inputs not yet handed to a running assignment. */
@@ -318,6 +329,7 @@ export interface Ticket {
 export interface Follow { thread: string; own: boolean; closed?: { at: string; outcome: 'merged' | 'closed' } }
 /** Chosen by trusted scheduling code, never by source text or tool arguments. Runner targets are reserved, not enabled. */
 export type ExecutionTarget = { kind: 'local' } | { kind: 'runner'; environmentId: string; workspaceId: string }
+  | { kind: 'codex-worker'; deviceId: string; selection: string; owner: string; agent?: PersonalAgent }
 export interface Execution {
   name: string; directory: string; assignment: string
   /** Absent on older records: explicitly interpreted as local execution. */

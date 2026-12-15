@@ -65,7 +65,8 @@ class NativeWindowsControl {
     const record = await this.owned(), current = await this.request()
     const occupied = !record && (current || await this.portOccupied())
     return { pids: record ? [record.pid] : [], cwd: record?.uncertain || occupied ? '' : record?.cwd || this.root,
-      url: record?.url || this.base, manually_stopped: fs.existsSync(this.stopFile), health: current?.health || null, setup: current?.setup || null }
+      url: record?.url || this.base, owned: !!record && !record.uncertain,
+      manually_stopped: fs.existsSync(this.stopFile), health: current?.health || null, setup: current?.setup || null }
   }
   async portOccupied() {
     const address = new URL(this.base)

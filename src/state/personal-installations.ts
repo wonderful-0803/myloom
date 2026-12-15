@@ -1,6 +1,8 @@
 /** The portal identifies employees. A second, browser-bound Feishu grant identifies that same employee inside their bot. */
 import { randomBytes, randomUUID } from 'node:crypto'
 import { z } from 'zod'
+import { guideRound, type GuideRound } from '../app/loom-guide.ts'
+import { currentLoomRelease, type LoomReleaseStatus } from '../app/loom-releases.ts'
 import { KV } from '../kv.ts'
 import { AccessDenied, type Installation } from './access.ts'
 import type { LoginProvider } from './auth.ts'
@@ -18,8 +20,6 @@ export interface EmployeeBot {
 }
 interface BotPermissions { verifiedByList: boolean; requested: string[] }
 interface Pending { permissions: BotPermissions; appId: string; botId: string; name: string; secretRef: string; browser: string; state: string; until: number; exchanging?: boolean }
-// Change only when a new one-time guide is intentionally issued to all employees.
-const guideRound = '3'
 export interface PersonalOptions {
   store: StateStore; scope: StateScope; portalAppId: string; verifier: Pick<WorkbenchHttpControl, 'verify'>
   secrets: { save(secret: string): Promise<string>; read(ref: string): Promise<string>; remove(ref: string): Promise<void> }
@@ -40,16 +40,16 @@ export class PersonalInstallations {
     if (!bot || bot.owner !== id.actor || bot.installation.tenantKey !== id.tenantKey) throw new StateConflict('请先连接自己的机器人并确认飞书身份。')
     return bot
   }
-  private guideKey(id: PortalIdentity) {
-    return hash([this.options.portalAppId,id.tenantKey,id.actor,guideRound])
+  private guideKey(id: PortalIdentity, round: GuideRound) {
+    return hash([this.options.portalAppId,id.tenantKey,id.actor,round])
   }
-  async guideStatus(id: PortalIdentity) {
-    const guideKey = this.guideKey(id)
+  async guideStatus(id: PortalIdentity, round: GuideRound = guideRound) {
+    const guideKey = this.guideKey(id,round)
     const guideSeen = await this.options.store.transaction(this.options.scope, async tx => !!await tx.get('kv',KV.workbench.guideSeen(guideKey)))
     return { guideKey, guideSeen }
   }
-  async status(id: PortalIdentity) {
-    const guideKey = this.guideKey(id)
+  async status(id: PortalIdentity, round: GuideRound = guideRound) {
+    const guideKey = this.guideKey(id,round)
     return this.options.store.transaction(this.options.scope, async tx => {
       const bot = (await tx.get<EmployeeBot>('installation',this.owner(id)))?.value
       const guideSeen = !!await tx.get('kv',KV.workbench.guideSeen(guideKey))
@@ -57,12 +57,23 @@ export class PersonalInstallations {
         permissions: bot?.permissions, appId: bot?.installation.appId, spaceId: bot?.first?.group.spaceId }
     })
   }
-  async dismissGuide(id: PortalIdentity, guideKey: string) {
-    if (guideKey !== this.guideKey(id)) throw new StateConflict('使用指南已更新，请刷新页面。')
+  async dismissGuide(id: PortalIdentity, guideKey: string, round: GuideRound = guideRound) {
+    if (guideKey !== this.guideKey(id,round)) throw new StateConflict('使用指南已更新，请刷新页面。')
     return this.options.store.transaction(this.options.scope, async tx => {
       const key = KV.workbench.guideSeen(guideKey)
       if (!await tx.get('kv', key)) await tx.put('kv', key, { seen: true }, 0)
       return { guideKey, guideSeen: true }
+    })
+  }
+  async releaseStatus(id: PortalIdentity, acknowledge?: string): Promise<LoomReleaseStatus> {
+    const version = currentLoomRelease.version
+    const receiptKey = hash([this.options.portalAppId,id.tenantKey,id.actor,version])
+    if (acknowledge!==undefined && acknowledge!==receiptKey) throw new StateConflict('版本公告已更新，请刷新页面。')
+    return this.options.store.transaction(this.options.scope, async tx => {
+      const key = KV.workbench.releaseSeen(receiptKey)
+      const receipt = await tx.get('kv',key)
+      if (!receipt && acknowledge===receiptKey) await tx.put('kv',key,{ seen:true },0)
+      return { version, receiptKey, seen:!!receipt || acknowledge===receiptKey }
     })
   }
   async begin(id: PortalIdentity, raw: unknown) {

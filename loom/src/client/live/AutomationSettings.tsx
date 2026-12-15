@@ -1,9 +1,11 @@
 import React, { useState } from 'react';
 import type { LoomSnapshot } from '../../../../src/app/loom-types';
 import { api, enc, modeName, ruleName } from './api';
-import { useWorkspace } from './context';
+import { useWorkspace, useWorkspaceRequest } from './context';
 import { GroupModeHelp } from './UsageGuide';
 import { Panel, Switch } from './ui';
+import { WorkFrequencyField } from './WorkFrequency';
+import type { WorkFrequency } from '../../../../src/work-frequency';
 
 type Mode = LoomSnapshot['mode'];
 const modeHint: Record<Mode, string> = {
@@ -15,20 +17,34 @@ const modeHint: Record<Mode, string> = {
 /** Base-rule mode and switches. Each save carries its own revision so a stale page cannot overwrite newer settings. */
 export function AutomationSettings() {
   const { data, locked, run } = useWorkspace();
-  const [pick, setPick] = useState<Mode | null>(null);
-  const mode = pick ?? data.mode;
+  const [draft, setDraft] = useState<{ mode?: Mode; workFrequency?: WorkFrequency; revision: number }>();
+  const request = useWorkspaceRequest();
+  const saved = data.automation.workFrequency;
+  const mode = draft?.mode ?? data.mode;
+  const hint = saved && mode === 'auto' ? '按本群的工作频率发现需求，符合已启用规则时自动创建任务。'
+    : data.workspace?.mode === 'group' && mode === 'observe' ? '群里的候选需求会出现在「消息」中，供你查看。' : modeHint[mode];
+  const dirty = draft && (draft.mode || draft.workFrequency);
+  const stale = Boolean(dirty && draft.revision !== data.automation.revision);
+  const select = (change: { mode?: Mode; workFrequency?: WorkFrequency }) => setDraft(previous => {
+    const next = { revision: data.automation.revision, ...previous, ...change };
+    return next.mode || next.workFrequency ? next : undefined;
+  });
   const disabled = locked || data.workspace?.canManage === false;
   return <Panel title="自主处理" aside={data.workspace?.mode === 'group' && <GroupModeHelp />}>
     <div className="lv-seg is-wide" role="radiogroup" aria-label="基础规则处理模式">
       {(['auto', 'observe', 'off'] as Mode[]).map(value =>
-        <button type="button" role="radio" key={value} aria-checked={mode === value} disabled={disabled} onClick={() => setPick(value === data.mode ? null : value)}>{modeName[value]}</button>)}
+        <button type="button" role="radio" key={value} aria-checked={mode === value} disabled={disabled || stale} onClick={() => select({ mode: value === data.mode ? undefined : value })}>{modeName[value]}</button>)}
     </div>
-    <p className="lv-fine">{mode === 'observe' && data.workspace?.mode === 'group' ? '只记录候选需求，不自动接单；群内共享模式不生成个人草稿。' : modeHint[mode]}</p>
-    {pick && <div className="lv-actions">
-      <button type="button" className="lv-btn is-primary" disabled={disabled} onClick={() => void run(async () => {
-        const value = await api<{ message: string }>('/automation', 'PUT', { mode: pick, revision: data.automation.revision }); setPick(null); return value.message;
-      })}>切换为{modeName[pick]}</button>
-      <button type="button" className="lv-link" onClick={() => setPick(null)}>取消</button>
+    <p className="lv-fine">{hint}</p>
+    {saved && <WorkFrequencyField value={draft?.workFrequency ?? saved} disabled={disabled || stale || mode === 'off'}
+      onChange={value => select({ workFrequency: value === saved ? undefined : value })} />}
+    {stale && <p className="lv-fine" role="status">群设置已更新，请取消后重新选择。</p>}
+    {dirty && <div className="lv-actions">
+      <button type="button" className="lv-btn is-primary" disabled={disabled || stale} onClick={() => void run(async () => {
+        const value = await request<{ message: string }>('/automation', 'PUT', draft);
+        setDraft(undefined); return value.message;
+      })}>{draft.workFrequency ? '保存设置' : draft.mode && '切换为' + modeName[draft.mode]}</button>
+      <button type="button" className="lv-link" onClick={() => setDraft(undefined)}>取消</button>
     </div>}
     <ul className="lv-rules">{data.rules.map(rule => <li key={rule.id}>
       <div><strong>{ruleName[rule.id] ?? rule.name}</strong><details><summary>适用范围</summary><p>{rule.text}</p></details></div>

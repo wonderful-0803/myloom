@@ -3,8 +3,8 @@ import { createServer, get as httpGet } from 'node:http'
 import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { afterEach, describe, expect, it } from 'vitest'
-import { AccessDenied, AsyncTaskRuntime, bytesHash, confirmDrained, DurableArtifacts, LocalBlobStore, PostgresStateStore,
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { AccessDenied, AsyncTaskRuntime, bytesHash, confirmDrained, DurableArtifacts, DurableResults, LocalBlobStore, PostgresStateStore,
   ProductAccess, ProductSessions, productHttp, SqliteStateStore, StateConflict, StateProduct } from '../../src/state/index.ts'
 import type { BlobCatalog, StateStore, SettingsRecord, ArtifactPublish } from '../../src/state/index.ts'
 import { KV } from '../../src/kv.ts'
@@ -17,13 +17,14 @@ import { renderDocx } from '../../src/document-render.ts'
 import { DOCX_MIME } from '../../src/document-format.ts'
 import { validateDocx } from '../../src/state/docx.ts'
 import { issueOperatorCode, OperatorLogin, requireConsoleOrigin } from '../../src/state/operator-login.ts'
+import { productFixture } from './fixtures/product.ts'
 
 const url = process.env.LOOM_STATE_TEST_DATABASE_URL
 if (url && !new URL(url).pathname.endsWith('_test')) throw new Error('Product tests require disposable _test database')
 const stores: StateStore[] = [], folders: string[] = [], stops: (() => Promise<unknown>)[] = []
 afterEach(async () => { await Promise.all(stops.splice(0).map(stop => stop())); await Promise.all(stores.splice(0).map(store => store.close())); await Promise.all(folders.splice(0).map(folder => rm(folder, { recursive: true, force: true }))) })
 for (const kind of ['sqlite', 'postgres'] as const) (kind === 'postgres' && !url ? describe.skip : describe)(`external-state product: ${kind}`, () => {
-  async function fixture(holdWork = true) {
+  async function fixture(holdWork = true, { deferJobs = false } = {}) {
     const folder = await mkdtemp(join(tmpdir(), 'loom-product-')); folders.push(folder)
     const scope = { tenantId: `test-${randomUUID()}`, spaceId: 'personal' }, path = join(folder, 'state.sqlite')
     const open = async () => { const store = kind === 'postgres' ? await PostgresStateStore.open({ connectionString: url }) : await SqliteStateStore.open(path); stores.push(store); return store }
@@ -36,6 +37,7 @@ for (const kind of ['sqlite', 'postgres'] as const) (kind === 'postgres' && !url
     const runtime = new AsyncTaskRuntime({ store, scope, actorId: 'ou_owner', authorize: access.authorize,
       assess: async () => ({ kind: 'ignore', reason: 'fixture' }), work: async () => holdWork ? { state: 'hold', reason: 'Explicit fixture backend' } : { state: 'done' }, stop: async () => ({ state: 'done' }),
       delivery: { authorize: async () => {}, send: async () => { throw new Error('No external messages in this test') } } })
+    if (deferJobs) vi.spyOn(runtime.consumer, 'kick').mockImplementation(() => {})
     stops.push(() => runtime.stop())
     const product = new StateProduct({ store, scope, access, runtime, artifacts }), identity = (id: string = randomUUID()) => ({ id, userId: 'ou_owner' })
     const trigger = feishuTrigger({ message_id: 'om_test', chat_id: 'oc_test', chat_type: 'group', sender_id: 'ou_owner', sender_type: 'user', content: 'Summarize fictional record R1', create_time: String(Date.parse('2026-11-11T00:00:00Z')), mentions: [{ id: 'ou_bot' }] }, 'ou_bot', 'cli_test')!
@@ -47,6 +49,38 @@ for (const kind of ['sqlite', 'postgres'] as const) (kind === 'postgres' && !url
     const publish = (overrides: Partial<ArtifactPublish> = {}) => artifacts.publish(identity(), { subject, body: 'Fictional R1 report', expectedVersion: 0, author: 'agent', writer, ...overrides })
     return { folder, scope, store, open, blobs, access, artifacts, runtime, product, identity, subject, writer, trigger, publish }
   }
+
+  it.each([false, true])('finds older task receipts beyond the workspace limit (shared: %s)', async shared => {
+    const f = await productFixture(kind, shared)
+    const owner = 'ou_owner', viewer = shared ? 'ou_second' : owner
+    const artifacts = new DurableArtifacts({ ...f, authorize: (...args) => f.access.artifact(...args) })
+    const wire = { async *events() {}, lark: async () => { throw new Error('Receipt lookup must not call Feishu') } }
+    const results = new DurableResults({ ...f, artifacts, wire })
+    const runtime = new AsyncTaskRuntime({ ...f, actorId: owner, authorize: f.access.authorize,
+      assess: async () => ({ kind: 'ignore', reason: 'fixture' }), work: async () => ({ state: 'done' }),
+      stop: async () => ({ state: 'done' }), delivery: { authorize: async () => {}, send: async () => { throw new Error('Unexpected send') } },
+    })
+    vi.spyOn(runtime.consumer, 'kick').mockImplementation(() => {})
+    stops.push(async () => { await runtime.stop(); await f.close() })
+    const product = new StateProduct({ ...f, runtime, artifacts, results })
+    const trigger = feishuTrigger(f.raw('receipt', 'Fictional receipt history'), f.installation.botId, f.installation.appId)!
+    if (shared) trigger.meta.loomSpace = f.scope.spaceId
+    await runtime.receive({ id: 'receive', userId: owner }, f.installation.id, 'om_receipt', trigger)
+    const { ticketId } = await runtime.app.decide({ id: 'decide', userId: owner }, trigger.id,
+      { kind: 'accept', title: 'Selected task', scope: 'Fictional', reason: 'fixture' })
+    const old = { id: 'z-selected', owner, ticketId, version: 1, mode: 'feishu', status: 'sent', at: '2026-01-01T00:00:00Z',
+      updatedAt: '2026-01-01T00:00:00Z', destination: '飞书原线程' }
+    await f.store.transaction(f.scope, async tx => {
+      const put = (receipt: typeof old) => tx.put('kv', KV.results.receipt(receipt.id), receipt, 0, { relation: 'results.receipt' })
+      for (let i = 0; i < 100; i++) await put({ ...old, id: `a-other-${i}`, ticketId: 'other', at: '2026-02-01T00:00:00Z', updatedAt: '2026-02-01T00:00:00Z' })
+      await put(old)
+      await put({ ...old, id: 'another-owner', owner: 'ou_unrelated' })
+    })
+    const read = (actor: string, id = ticketId!) => product.handle(actor, 'GET', ['tasks', id, 'delivery'], {}, undefined, 'delivery')
+    await expect(read(viewer)).resolves.toMatchObject({ receipts: [old] })
+    await expect(read('ou_unrelated')).rejects.toBeInstanceOf(AccessDenied)
+    await expect(read(viewer, 'other')).rejects.toBeInstanceOf(AccessDenied)
+  })
   it('deletes only the authorized delegation, pauses its inferred work and rejects stale and replayed creates', async () => {
     const f = await fixture(), actor = 'ou_owner'
     const draft = { title: 'Fictional status', chatIds: ['oc_test'], keywords: ['R1'], enabled: true, mode: 'auto', requestId: randomUUID(), revision: 1 }
@@ -110,6 +144,51 @@ for (const kind of ['sqlite', 'postgres'] as const) (kind === 'postgres' && !url
     expect(tools('writing', true)).toEqual(['loom_review_copy'])
     expect(tools('research', false)).toEqual([])
   })
+  it('projects a drained legacy progress turn as actionable and resumes the original ticket only when allowed', async () => {
+    const f = await fixture(true, { deferJobs: true }), user = 'ou_owner'
+    const product = new StateProduct({ ...f.product.options, workerTeam: true })
+    const { subject, writer: { assignmentId } } = f
+    const continueTask = (actor = user, id = randomUUID()) => product.handle(actor, 'POST', ['tasks', subject, 'intervention'], {},
+      { action: 'continue', assignment: assignmentId, revision: 0 }, id)
+    await f.store.transaction(f.scope, async tx => {
+      const row = (await tx.get<Ticket>('ticket', subject))!
+      const at = new Date(await tx.now()).toISOString(), assignment = row.value.assignments.at(-1)!
+      row.value.undelivered = []
+      assignment.state = 'running'
+      assignment.startedAt = at
+      assignment.deliveredAt = at
+      assignment.idleAt = at
+      assignment.report = { state: 'progress', at, summary: '已核对两组测试的计时起点。' }
+      await tx.put('ticket', subject, row.value, row.revision, { active: true, at })
+      await tx.put('kv', KV.workerTeam.binding(subject), specialistFor(row.value, false), 0)
+    })
+    expect((await product.snapshot(user)).tasks[0]).toMatchObject({ executionState: 'queued', intervention: { waiting: false } })
+    await expect(continueTask()).rejects.toBeInstanceOf(StateConflict)
+
+    const activeLease = await f.store.transaction(f.scope, async tx => {
+      await tx.jobs.cancel('domain.launch', assignmentId)
+      await tx.jobs.cancel('domain.input', assignmentId)
+      return (await tx.leases.acquire('worker-' + subject, 'fixture-owner', 30_000))!
+    })
+    expect((await product.snapshot(user)).tasks[0]).toMatchObject({ executionState: 'running', intervention: { waiting: false } })
+    await expect(continueTask()).rejects.toBeInstanceOf(StateConflict)
+    await f.store.transaction(f.scope, tx => tx.leases.release(activeLease))
+    expect((await product.snapshot(user)).tasks[0]).toMatchObject({
+      id: subject, executionState: 'waiting', intervention: { waiting: true, nextStep: { kind: 'continue' } }, summary: '已核对两组测试的计时起点。',
+    })
+    expect(await product.progress(user, subject)).toMatchObject({ phase: 'waiting', label: 'Worker 本轮已结束，待提交最终结果' })
+    await expect(continueTask('ou_other')).rejects.toBeInstanceOf(AccessDenied)
+    const requestId = randomUUID()
+    await expect(continueTask(user, requestId)).resolves.toEqual({ ticketId: subject })
+    await expect(continueTask(user, requestId)).resolves.toEqual({ ticketId: subject })
+    await f.store.transaction(f.scope, async tx => {
+      const ticket = (await tx.get<Ticket>('ticket', subject))!.value
+      expect(ticket.assignments).toHaveLength(2)
+      expect(ticket.assignments[0]?.report?.summary).toBe('已核对两组测试的计时起点。')
+      expect(ticket.inputs.filter(input => input.kind === 'material')).toHaveLength(0)
+      expect(await tx.jobs.get('domain.launch', ticket.assignments[1]!.id)).toBeDefined()
+    })
+  })
   it('stores immutable scoped bytes, rejects symlinks and corruption, and refuses arbitrary object paths', async () => {
     const f = await fixture(), ref = await f.blobs.put(f.scope, Buffer.from('bytes'))
     expect(await f.blobs.put(f.scope, Buffer.from('bytes'))).toEqual(ref)
@@ -136,6 +215,36 @@ for (const kind of ['sqlite', 'postgres'] as const) (kind === 'postgres' && !url
     })
     const progress = await f.product.handle('ou_owner', 'POST', ['tasks', f.subject, 'recovery'], {}, {}, randomUUID())
     expect(inspected).toBe(1); expect(progress).toMatchObject({ phase: 'blocked', unavailable: expect.stringContaining('无法核验') })
+    expect((await f.product.snapshot('ou_owner')).tasks[0]).toMatchObject({ status: 'blocked', intervention: { recoveryRequired: true } })
+  })
+  it('adds materials directly to a waiting ticket and supports closing it without assistant delivery after takeover', async () => {
+    const f = await fixture(false), user = 'ou_owner'
+    await f.runtime.app.assignmentStarted(f.identity(),f.subject,f.writer.assignmentId,f.writer.lease)
+    const nextStep = { kind: 'material', prompt: '请提供产品说明的正文，或粘贴可打开的来源链接。' } as const
+    await f.runtime.app.report(f.identity(),f.subject,f.writer.assignmentId,f.writer.lease,0,{state:'waiting',summary:'需要资料。',nextStep})
+    const path = ['tasks',f.subject,'intervention']
+    const snapshot = await f.product.snapshot(user), starting = snapshot.tasks.find(task=>task.id===f.subject)!
+    expect(starting.intervention).toMatchObject({ waiting: true, nextStep })
+    const noMaterial = { action:'continue',assignment:f.writer.assignmentId,revision:0 }
+    await expect(f.product.handle(user,'POST',path,{},noMaterial,randomUUID())).rejects.toThrow('请先补充当前任务需要的信息')
+    const action = { ...noMaterial,url:'https://example.org/source',instruction:'仅用此来源' }
+    await expect(f.product.handle('ou_other','POST',path,{},action,randomUUID())).rejects.toBeInstanceOf(AccessDenied)
+    await f.product.handle(user,'POST',path,{},action,randomUUID())
+    const active = (await f.product.snapshot(user)).tasks.find(task=>task.id===f.subject)!
+    expect(active.intervention).toMatchObject({waiting:false,materialCount:1,assignment:expect.not.stringMatching(f.writer.assignmentId)})
+    expect(active.intervention?.nextStep).toBeUndefined()
+    await expect(f.product.handle('ou_other','GET',path,{},undefined,'read')).rejects.toBeInstanceOf(AccessDenied)
+    expect(await f.product.handle(user,'GET',path,{},undefined,'read')).toMatchObject([{ url:action.url,instruction:action.instruction }])
+    await f.runtime.app.changeControl(f.identity(),f.subject,0,'takeover')
+    await f.store.transaction(f.scope,tx=>confirmDrained(tx,f.subject,1))
+    await f.product.handle(user,'POST',path,{},{
+      action:'save',assignment:active.intervention!.assignment,revision:1,text:'保存后仍由人处理。',
+    },randomUUID())
+    await f.product.handle(user,'PUT',['artifacts',f.subject],{},{ version:0,body:'人工整理的报告' },randomUUID())
+    await f.product.handle(user,'POST',path,{},{ action:'complete',assignment:active.intervention!.assignment,revision:1 },randomUUID())
+    expect((await f.product.snapshot(user)).tasks.find(task=>task.id===f.subject)).toMatchObject({completed:true,intervention:{manualCompletion:true,materialCount:2}})
+    expect((await f.product.artifact(user,f.subject)).body).toBe('人工整理的报告')
+    expect(await f.store.transaction(f.scope,tx=>tx.scan('outbox',{relation:f.subject}))).toEqual([])
   })
   it('publishes a real Word file and retained body, reauthorizes historical downloads and survives adapter replacement', async () => {
     const f = await fixture(), bytes = await renderDocx('Fictional', '# R1\n\nOnly a test'), sha256 = bytesHash(bytes)
@@ -193,6 +302,58 @@ for (const kind of ['sqlite', 'postgres'] as const) (kind === 'postgres' && !url
     await expect(f.product.snapshot('ou_other')).rejects.toBeInstanceOf(AccessDenied)
     expect(await f.store.transaction(f.scope, tx => tx.jobs.list())).toEqual(before)
     expect(JSON.stringify(snapshot)).not.toContain('state.sqlite')
+  })
+  it('projects catalog rows, searches beyond the first page and rechecks task and report authorization', async () => {
+    const f = await fixture(false, { deferJobs: true }), actor = 'ou_owner'
+    await f.publish()
+    await f.store.transaction(f.scope, async tx => {
+      const original = (await tx.get<Ticket>('ticket', f.subject))!.value
+      const fence = (await tx.get('control', f.subject))!.value
+      const createdAt = '2099-01-01T00:00:00.000Z'
+      for (let index = 0; index < 100; index++) {
+        const id = 'newer-' + index
+        await tx.put('ticket', id, { ...original, id, title: 'More recent task', createdAt, mandate: { ...original.mandate, scope: 'Other material' } }, 0, { at: createdAt })
+        await tx.put('control', id, fence, 0)
+      }
+      const id = 'zz-another-owner'
+      await tx.put('ticket', id, { ...original, id, title: 'Fictional summary restricted', createdAt,
+        mandate: { ...original.mandate, actor: { ...original.mandate.actor, id: 'ou_other' } } }, 0, { at: createdAt })
+    })
+    const page = await f.product.handle(actor, 'GET', ['catalog'], {}, undefined, 'read') as Awaited<ReturnType<StateProduct['catalog']>>
+    expect(page.next).toBeTruthy()
+    expect(page).not.toHaveProperty('events')
+    expect(page).not.toHaveProperty('connection')
+    expect(page.tasks).toHaveLength(99)
+    expect(page.tasks[0]).not.toHaveProperty('createdAt')
+    expect(page.tasks[0]?.control).not.toHaveProperty('revision')
+    const readHits = (q: string, after?: string) => f.product.handle(actor, 'GET', ['catalog', 'search'], { q, ...(after && { after }) }, undefined, 'read') as
+      Promise<Awaited<ReturnType<StateProduct['catalogSearch']>>>
+    const first = await readHits('fictional summary')
+    expect(first.hits).toEqual([])
+    expect((await readHits('fictional summary', first.next)).hits).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: f.subject, kind: 'task' }), expect.objectContaining({ id: f.subject, kind: 'doc' }),
+    ]))
+    const old = await f.product.catalog(actor, page.next)
+    expect(old.artifacts[0]).toMatchObject({ subject: f.subject, version: 1 })
+    expect(old.artifacts[0]).not.toHaveProperty('body')
+    expect(old.artifacts[0]).not.toHaveProperty('sources')
+    const detail = await f.product.taskDetail(actor, f.subject)
+    expect(detail.task.control.revision).toBe(0)
+    expect((await f.product.artifact(actor, f.subject)).body).toBe('Fictional R1 report')
+    expect(await f.product.catalogSources(actor)).toEqual([{
+      event: expect.objectContaining({ id: f.trigger.id, text: 'Summarize fictional record R1' }), hash: hash(f.trigger),
+    }])
+    await expect(f.product.taskDetail(actor, 'zz-another-owner')).rejects.toBeInstanceOf(AccessDenied)
+
+    await f.store.transaction(f.scope, async tx => {
+      const row = (await tx.get<SettingsRecord>('settings', 'current'))!
+      row.value.settings.sources.feishu!.enabled = false
+      await tx.put('settings', row.id, row.value, row.revision)
+    })
+    expect((await f.product.catalog(actor, page.next)).artifacts).toEqual([])
+    expect(await f.product.catalogSources(actor)).toEqual([])
+    expect((await readHits('fictional summary', first.next)).hits).toEqual([])
+    await expect(f.product.taskDetail(actor, f.subject)).rejects.toBeInstanceOf(AccessDenied)
   })
   it('rejects invalid installed source configuration instead of silently disabling the Feishu connection', async () => {
     const f = await fixture()

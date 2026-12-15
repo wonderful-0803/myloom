@@ -1,13 +1,15 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createServer } from 'node:http'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
-import { CompanyServer, CompanyGroups, AppGroupAdmins, GroupEventBroker, CompanyCapacity, productHttp, groupCompanyConfig, AccessDenied } from '../../src/state/index.ts'
+import { CompanyServer, CompanyGroups, CodexWorkerDirectory, AppGroupAdmins, GroupEventBroker, CompanyCapacity, productHttp, groupCompanyConfig, AccessDenied } from '../../src/state/index.ts'
 import type { FeishuWire, SettingsRecord, CompanyGroupRecord, CompanyBackend } from '../../src/state/index.ts'
+import { codexWorkerDevicePath, codexWorkerSetupPath, personalAgentPath } from '../../src/app/codex-worker-types.ts'
 import { NativeOfficeBackend } from '../../src/state/native.ts'
 import { proposedDeadline } from '../../src/state/deadlines.ts'
+import { FeishuBotOutsideChat } from '../../src/state/feishu-cli.ts'
 import { GroupSummaries, nextSummaryRun, summaryPeriod } from '../../src/state/group-summaries.ts'
 import { feishuTrigger } from '../../src/sources/feishu-trigger.ts'
 import { nativeFixture } from './fixtures/native.ts'
@@ -16,13 +18,14 @@ const closes: (() => Promise<unknown>)[] = []
 afterEach(async () => { for (const close of closes.splice(0).reverse()) await close() })
 async function until(check: () => boolean | Promise<boolean>) { const end = performance.now() + 8000; while (performance.now() < end) { if (await check()) return; await delay(10) } throw Error('Multi-group checkpoint timeout') }
 for (const dialect of ['sqlite', 'postgres'] as const) (dialect === 'postgres' && !testURL ? describe.skip : describe)(`independent group host: ${dialect}`, () => {
-  async function fixture(failFirstBoot = false, pilot = false) {
+  async function fixture(failFirstBoot = false, pilot = false, workers = false) {
     const f = await productFixture(dialect, true); closes.push(f.close)
+    const workerDirectory = workers ? new CodexWorkerDirectory(f.store, f.scope) : undefined
     const lifetime = new AbortController(), queue: unknown[] = []; let wake: (() => void) | undefined, watches = 0
     const files: { target: { messageId?: string }; body: string }[] = []
     const questions: { target: string; id: string; text: string }[] = []
     let loginActor = 'ou_owner', administrator: string | undefined = 'ou_third'
-    let roleReads = 0
+    let roleReads = 0, botOutsideChat: string | undefined
     let documentShared = true, hiddenDocumentRead = false
     const wire: FeishuWire = { verify: async () => {}, async *events(signal, ready) {
       watches++; ready?.(); const abort = () => wake?.(); signal.addEventListener('abort', abort, { once: true })
@@ -47,6 +50,7 @@ for (const dialect of ['sqlite', 'postgres'] as const) (dialect === 'postgres' &
       if (args.some(arg => arg.startsWith('/open-apis/im/v1/chats/'))) return { name: 'Verified B' } as T
       if (args.includes('+chat-members-list') && args.includes('oc_other')) return {users:[{member_id:'ou_other'}],has_more:false} as T
       if (args.includes('+chat-members-list') && args.includes('oc_partial')) return {users:[{member_id:'ou_third'}],has_more:true} as T
+      if (args.includes('+chat-members-list') && botOutsideChat && args.includes(botOutsideChat)) throw new FeishuBotOutsideChat()
       if (args.includes('+chat-members-list')) return { users: [{ member_id: 'ou_owner', name: 'Owner' }, { member_id: 'ou_third', name: 'Third' }], has_more: false } as T
       if (args.includes('+messages-reply') && args.includes('收到。你希望哪天几点开始处理？')) {
         const id = 'om_question_' + randomUUID()
@@ -71,7 +75,8 @@ for (const dialect of ['sqlite', 'postgres'] as const) (dialect === 'postgres' &
         await invoke('orchestrator_report', { state: 'ready', summary: String(trigger.text) })
       }); hosts.push(host)
       const server = await CompanyServer.open({ store: f.store, scope: { ...f.scope, spaceId }, installationId: 'installed', blobRoot: join(f.folder, 'objects'), scratch: join(f.folder, 'compute', spaceId), assets,
-        origin: 'http://127.0.0.1:3085', port: 0, cli: 'never-called', wire: broker.subscribe(chatId), embedded: true, development: true,
+        origin: workers ? 'https://loom.example' : 'http://127.0.0.1:3085', port: 0, cli: 'never-called', wire: broker.subscribe(chatId), embedded: true, development: true,
+        workerDirectory, ...(workers && chatId === 'oc_test' && { teamProjects: { spaceId, since: f.installation.since } }),
         login: { authorizeUrl: state => `https://login.example/?state=${state}`, exchange: async () => ({ openId: loginActor, tenantKey: 'test-tenant', expiresIn: 3600 }) },
         backend: async services => { const native = new NativeOfficeBackend({ ...services, context: host.context }); return capacity.wrap({ assess: async () => ({ kind: 'accept', title: 'Fictional summary', scope: 'Only supplied records', reason: 'test' }), work: (...args) => native.work(...args), stop: (...args) => native.stop(...args), close: () => native.close() }) } })
       servers.push(server); await server.start(); return server
@@ -86,8 +91,9 @@ for (const dialect of ['sqlite', 'postgres'] as const) (dialect === 'postgres' &
     const publish = (raw: unknown) => { queue.push(raw); wake?.() }
     const create = (patch = {}) => groups.create('ou_owner', { chatId: 'oc_second', masters: ['ou_owner', 'ou_third'], mode: 'auto', requestId: randomUUID(), ...patch })
     await until(() => primary.sourceHealth === 'ready')
-    return { ...f, setAdmin: (value?: string) => { administrator = value }, roleReads: () => roleReads, groups, broker, primary, servers, wire, files, hosts, create, publish, questions, make, watches: () => watches, actor: (value: string) => { loginActor = value }, assets,
-      unshare: () => { documentShared = false }, hiddenDocumentRead: () => hiddenDocumentRead }
+    return { ...f, workerDirectory, setAdmin: (value?: string) => { administrator = value }, roleReads: () => roleReads, groups, broker, primary, servers, wire, files, hosts, create, publish, questions, make, watches: () => watches, actor: (value: string) => { loginActor = value }, assets,
+      unshare: () => { documentShared = false }, hiddenDocumentRead: () => hiddenDocumentRead,
+      setBotOutsideChat: (chat?: string) => { botOutsideChat = chat } }
   }
   it('resolves historical senders for authorized group readers without exposing the roster or granting task authority', async () => {
     const f = await fixture()
@@ -120,6 +126,53 @@ for (const dialect of ['sqlite', 'postgres'] as const) (dialect === 'postgres' &
     await expect(f.primary.product.artifact('ou_owner', b.tasks[0]!.id)).rejects.toBeInstanceOf(AccessDenied)
     await expect(second.product.handle('ou_owner', 'POST', ['tasks', a.tasks[0]!.id, 'control'], {}, { action: 'pause', revision: 0 }, 'wrong-group-control')).rejects.toBeInstanceOf(AccessDenied)
     expect(f.hosts.every(host => host.failures.length === 0)).toBe(true)
+  }, 15000)
+
+  it('checks authorized workspace versions without projecting snapshots and invalidates only the changed group', async () => {
+    const f = await fixture(), added = await f.create(), second = f.servers[1]!
+    await until(() => second.sourceHealth === 'ready')
+    const sessions = f.primary.sessions.withMembership(actor => f.groups.authorize(actor))
+    const login = async (actor: string) => {
+      f.actor(actor)
+      const begin = await sessions.begin()
+      return (await sessions.callback(new URL(begin.location).searchParams.get('state')!, begin.browser, 'fixture')).token
+    }
+    const owner = await login('ou_owner'), peer = await login('ou_third')
+    const summaries = new GroupSummaries({ store: f.store, scope: f.scope, directory: { choices: async () => [],
+      resolve: async () => { throw new AccessDenied() } }, turn: async () => { throw new Error('Read-only fixture') } })
+    const runs = vi.spyOn(summaries, 'runs')
+    const snapshot = vi.spyOn(second.product, 'snapshot')
+    const handler = productHttp({ product: f.primary.product, sessions, origin: 'http://127.0.0.1:3085',
+      assets: f.assets, development: true, workspaces: f.groups, summaries })
+    const check = async (token?: string, since?: string) => {
+      let status = 0, body = ''
+      const url = '/orchestrator/api/loom/workspaces?updates=1&runs=1' + (since ? '&since=' + since : '')
+      await handler({ url, method: 'GET', headers: { cookie: token ? 'loom_session=' + token : undefined } } as IncomingMessage,
+        { setHeader() {}, writeHead(code: number) { status = code }, end(value: string) { body = value } } as unknown as ServerResponse)
+      return { status, body: JSON.parse(body) }
+    }
+    const first = await check(owner), restricted = await check(peer, first.body.version)
+    expect(first).toMatchObject({ status: 200, body: { data: { runs: [] } } })
+    expect(restricted.body.data.directory.groups.map((group: { spaceId: string }) => group.spaceId)).toEqual([added.spaceId])
+    expect(runs.mock.calls.map(([identity]) => identity.actor)).toEqual(['ou_owner', 'ou_third'])
+    expect(await check(owner, first.body.version)).toEqual({ status: 200, body: { version: first.body.version } })
+    expect((await check(undefined, first.body.version)).status).toBe(401)
+
+    f.publish(f.raw('watched', 'Fictional task and delivery', { chat_id: 'oc_second', sender_id: 'ou_third' }))
+    await until(() => f.files.length === 1)
+    const watched = (await check(owner, first.body.version)).body
+    const [unchanged, changed] = watched.data.directory.groups
+    expect(unchanged.snapshotVersion).toBe(first.body.data.directory.groups[0].snapshotVersion)
+    expect(changed.snapshotVersion).not.toBe(first.body.data.directory.groups[1].snapshotVersion)
+    expect(snapshot).not.toHaveBeenCalled()
+    const delivered = await second.product.snapshot('ou_owner')
+    expect(delivered.tasks).toHaveLength(1)
+    await until(async () => (await second.product.snapshot('ou_owner')).resultDeliveries.some(receipt => receipt.status === 'sent'))
+
+    const revision = delivered.policyRevision
+    await second.product.handle('ou_owner', 'PUT', ['workspace'], {}, { mode: 'group', revision, chatId: 'oc_second', masters: [{ id: 'ou_owner' }] }, 'revoke-watched-group')
+    expect((await check(peer, restricted.body.version)).status).toBe(403)
+    await expect(second.product.progress('ou_third', delivered.tasks[0]!.id)).rejects.toBeInstanceOf(AccessDenied)
   }, 15000)
   it('asks once and records an authorized exact answer without starting the Worker before that time', async () => {
     const f = await fixture(), code = '周五前合并loom和项目管理表'
@@ -459,6 +512,98 @@ for (const dialect of ['sqlite', 'postgres'] as const) (dialect === 'postgres' &
     expect((await request('/orchestrator/api/loom?workspace=' + added.spaceId)).status).toBe(403)
     expect((await f.groups.list('ou_owner')).groups.find(group => group.spaceId === added.spaceId)?.enabled).toBe(false)
   })
+  it('authorizes Personal Agent per enrolled group and routes opaque setup and device tokens across a restart', async () => {
+    const f = await fixture(false, true, true), directory = f.workerDirectory!
+    const added = await f.groups.create('ou_third', { chatId: 'oc_second', masters: ['ou_owner', 'ou_third'], mode: 'auto', requestId: randomUUID() })
+    const second = f.servers[1]!
+    const sessions = f.primary.sessions.withMembership(actor => f.groups.authorize(actor))
+    const login = async (actor: string) => {
+      f.actor(actor)
+      const begin = await sessions.begin()
+      return sessions.callback(new URL(begin.location).searchParams.get('state')!, begin.browser, 'synthetic-login')
+    }
+    const alice = await login('ou_owner'), bob = await login('ou_third')
+    const origin = 'https://loom.example'
+    const routes = productHttp({ product: f.primary.product, sessions, origin, assets: f.assets, workspaces: f.groups, workerDirectory: directory })
+    const server = createServer(routes)
+    await new Promise<void>(done => server.listen(0, '127.0.0.1', done))
+    closes.push(() => new Promise<void>(done => { server.close(() => done()); server.closeAllConnections() }))
+    const base = 'http://127.0.0.1:' + (server.address() as {port: number}).port
+    const browser = (identity: typeof alice, path: string, space: string, input?: unknown) => fetch(base + path + '?workspace=' + space, {
+      method: input === undefined ? 'GET' : 'POST',
+      headers: { cookie: '__Host-loom_session=' + identity.token, origin, 'x-loom-csrf': identity.csrf,
+        'idempotency-key': randomUUID(), 'content-type': 'application/json' },
+      ...(input === undefined ? {} : { body: JSON.stringify(input) }),
+    })
+    const bearer = (secret: string, path: string, input?: unknown) => fetch(base + path, {
+      method: input === undefined ? 'GET' : 'POST',
+      headers: { authorization: 'Bearer ' + secret, origin, 'content-type': 'application/json' },
+      ...(input === undefined ? {} : { body: JSON.stringify(input) }),
+    })
+    const prefix = '/orchestrator/api/loom', settings = prefix + personalAgentPath
+    expect(await (await browser(alice, prefix, added.spaceId)).json()).toMatchObject({
+      workspace: { codexWorkerAvailable: true, codexWorkerCanManage: false },
+    })
+    expect((await browser(alice, settings + '/setup', added.spaceId, {})).status).toBe(403)
+    expect((await browser(bob, settings + '/setup', f.scope.spaceId, {})).status).toBe(403)
+    expect((await browser(bob, settings + '/setup', randomUUID(), {})).status).toBe(403)
+
+    f.setBotOutsideChat('oc_second')
+    const unavailable = await browser(bob, settings, added.spaceId)
+    expect(unavailable.status).toBe(503)
+    expect(await unavailable.json()).toMatchObject({ error: expect.stringContaining('请群管理员在「群设置 → 群机器人」添加该机器人') })
+    expect((await browser(bob, settings + '/setup', added.spaceId, {})).status).toBe(503)
+    expect((await browser(alice, settings, f.scope.spaceId)).status).toBe(200)
+    f.setBotOutsideChat()
+
+    const setupA = await (await browser(alice, settings + '/setup', f.scope.spaceId, {})).json() as {code: string}
+    const setupB = await (await browser(bob, settings + '/setup', added.spaceId, { agent: 'gemini' })).json() as {code: string}
+    expect(await (await bearer(setupA.code, codexWorkerSetupPath)).json()).toMatchObject({ group: 'Fictional group', member: 'Owner' })
+    expect(await (await bearer(setupB.code, codexWorkerSetupPath)).json()).toMatchObject({ group: 'Verified B', member: 'Third', agent: 'gemini' })
+    const tokenA = randomBytes(32).toString('hex'), tokenB = randomBytes(32).toString('hex')
+    expect((await bearer(setupA.code, codexWorkerSetupPath, { token: tokenA, name: 'Device A' })).status).toBe(200)
+    expect((await bearer(setupB.code, codexWorkerSetupPath, { token: tokenA, name: 'Wrong device', agent: 'gemini' })).status).toBe(403)
+    expect((await bearer(setupB.code, codexWorkerSetupPath, { token: tokenB, name: 'Device B', agent: 'gemini' })).status).toBe(200)
+    const confirmB = { token: tokenB, name: 'Device B', agent: 'gemini' }
+    const replay = await bearer(setupB.code, codexWorkerSetupPath, confirmB)
+    expect(replay.status).toBe(200)
+    expect((await bearer(setupB.code, codexWorkerSetupPath, { ...confirmB, token: randomBytes(32).toString('hex') })).status).toBe(403)
+    const restarted = new CodexWorkerDirectory(f.store, f.scope)
+    restarted.register(f.primary.scope, f.primary.product.options.codexWorker!, true)
+    restarted.register(second.scope, second.product.options.codexWorker!)
+    expect(await restarted.resolve('device', tokenA)).toBe(f.primary.product.options.codexWorker)
+    expect(await restarted.resolve('device', tokenB)).toBe(second.product.options.codexWorker)
+
+    const statusA = await (await browser(alice, settings, f.scope.spaceId)).json()
+    const statusB = await (await browser(bob, settings, added.spaceId)).json()
+    expect(statusA).toMatchObject({ enabled: false, device: { name: 'Device A' } })
+    expect(statusB).toMatchObject({ enabled: false, device: { name: 'Device B', agent: 'gemini' } })
+    expect((await browser(bob, settings, added.spaceId, { action: 'enable', revision: statusB.revision })).status).toBe(200)
+    expect((await browser(alice, settings, f.scope.spaceId, { action: 'enable', revision: statusA.revision })).status).toBe(200)
+    f.publish(f.raw('only-a', '@Friday 请整理 A 群的发布计划，仅用本消息。', { chat_id: 'oc_test' }))
+    f.publish(f.raw('only-b', '@Friday 请整理 B 群的验收计划，仅用本消息。', { chat_id: 'oc_second', sender_id: 'ou_third' }))
+    const poll = async (token: string) => (await (await bearer(token, codexWorkerDevicePath, { action: 'poll' })).json()).offer as
+      { id: string; attempt: string; prompt: string } | undefined
+    let offerA: Awaited<ReturnType<typeof poll>>, offerB: Awaited<ReturnType<typeof poll>>
+    await until(async () => !!(offerA ??= await poll(tokenA)) && !!(offerB ??= await poll(tokenB)))
+    expect(offerA!.prompt).toContain('A 群的发布计划')
+    expect(offerA!.prompt).not.toContain('B 群的验收计划')
+    expect(offerB!.prompt).toContain('B 群的验收计划')
+    expect(offerB!.prompt).not.toContain('A 群的发布计划')
+    const beginA = { action: 'start', id: offerA!.id, attempt: offerA!.attempt }
+    expect((await bearer(tokenB, codexWorkerDevicePath, beginA)).status).toBe(403)
+    expect((await bearer(tokenA, codexWorkerDevicePath, beginA)).status).toBe(200)
+    const resultA = { action: 'finish', id: beginA.id, attempt: beginA.attempt, result: { kind: 'ready', markdown: 'A 群发布计划', format: 'text' } }
+    expect((await bearer(tokenB, codexWorkerDevicePath, resultA)).status).toBe(403)
+    expect((await bearer(tokenA, codexWorkerDevicePath, resultA)).status).toBe(200)
+    expect((await bearer(tokenA, codexWorkerDevicePath, resultA)).status).toBe(200)
+    await until(async () => (await f.primary.product.snapshot('ou_owner')).tasks.some(task => task.completed))
+    expect((await second.product.snapshot('ou_third')).tasks.some(task => task.completed)).toBe(false)
+    const enabledA = await (await browser(alice, settings, f.scope.spaceId)).json()
+    expect((await browser(alice, settings, f.scope.spaceId, { action: 'revoke', revision: enabledA.revision })).status).toBe(200)
+    expect((await bearer(tokenA, codexWorkerDevicePath, { action: 'poll' })).status).toBe(403)
+    expect((await bearer(tokenB, codexWorkerDevicePath, { action: 'poll' })).status).toBe(200)
+  }, 30_000)
   it('lets a verified app admin register only a group they belong to, preserving independent workspace authority', async () => {
     const f = await fixture(false, true)
     const actor = 'ou_third', input = { chatId: 'oc_second', masters: [actor], mode: 'observe', requestId: randomUUID() }
@@ -557,12 +702,12 @@ it('holds the legacy bot lease and interrupts only the overflowing subscription 
   expect(await f.store.transaction(f.scope, tx => tx.leases.acquire('source/installed', 'new-owner', 1000))).toBeDefined()
 })
 describe('group company config', () => {
-  it('never carries the company gateway or remote-execution profile into a group', () => {
+  it('keeps host-owned gateway, remote execution and shared context out of generated group files', () => {
     const primary = { tenantId: 'tenant', spaceId: 'primary', installationId: 'installed', databaseUrlEnv: 'LOOM_DATABASE_URL', origin: 'http://127.0.0.1:3084',
       cli: 'lark', blobRoot: '/var/lib/loom/objects', scratch: '/var/lib/loom/compute', legacyWorkspaceRoots: ['/old'], workerTools: { read: true },
-      gateway: { host: '192.168.0.158', port: 3443 }, remoteExecution: { environmentId: 'linux-2' } }
+      gateway: { host: '192.168.0.158', port: 3443 }, remoteExecution: { environmentId: 'linux-2' }, sharedContext: { spaceId: 'group' } }
     const value = groupCompanyConfig(primary, { spaceId: 'group', attachmentHome: '/var/lib/loom/groups/group/native', scratch: '/var/lib/loom/groups/group/compute' })
-    expect(value).not.toHaveProperty('gateway'); expect(value).not.toHaveProperty('remoteExecution')
+    expect(value).not.toHaveProperty('gateway'); expect(value).not.toHaveProperty('remoteExecution'); expect(value).not.toHaveProperty('sharedContext')
     expect(value).toMatchObject({ tenantId: 'tenant', installationId: 'installed', databaseUrlEnv: 'LOOM_DATABASE_URL', spaceId: 'group',
       attachmentHome: '/var/lib/loom/groups/group/native', scratch: '/var/lib/loom/groups/group/compute', legacyWorkspaceRoots: [], workerTools: { read: true } })
     expect(primary.gateway).toBeDefined(); expect(primary.remoteExecution).toBeDefined(); expect(primary.legacyWorkspaceRoots).toEqual(['/old'])

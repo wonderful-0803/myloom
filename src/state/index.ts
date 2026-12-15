@@ -17,6 +17,7 @@ export * from './http.ts'
 export * from './migrate.ts'
 export * from './feishu.ts'
 export * from './feishu-cli.ts'
+export { CliFeishuBase } from './feishu-base.ts'
 export * from './results.ts'
 export * from './server.ts'
 export * from './assistant.ts'
@@ -37,3 +38,5 @@ export { WorkspaceMemory, workspaceDream } from './workspace-memory.ts'
 export { GroupSummaries } from './group-summaries.ts'
 
 export { AppGroupAdmins } from './app-group-admins.ts'
+
+export { CodexWorkerDirectory } from './codex-worker-directory.ts'

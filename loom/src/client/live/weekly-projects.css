@@ -1,0 +1,15 @@
+.lv-weekly-projects { margin-block: 0 1rem; }
+.lv-weekly-project { padding-block: 0.8rem; }
+.lv-weekly-project + .lv-weekly-project { border-top: 1px solid var(--lv-line); }
+.lv-weekly-heading { display: flex; flex-wrap: wrap; gap: 0.5rem 0.8rem; align-items: baseline; }
+.lv-weekly-heading h3 { margin: 0; font-size: 1rem; }
+.lv-weekly-fields { display: grid; grid-template-columns: minmax(4.5rem, max-content) minmax(0, 1fr); gap: 0.25rem 0.8rem; margin-block: 0.55rem; }
+.lv-weekly-fields dt { font-weight: 600; }
+.lv-weekly-fields dd { margin: 0; overflow-wrap: anywhere; }
+.lv-weekly-work { margin-block: 0.45rem; padding-inline-start: 1.2rem; }
+.lv-weekly-work li { padding-block: 0.45rem; }
+.lv-weekly-work summary, .lv-weekly-pending summary { cursor: pointer; }
+.lv-weekly-source blockquote { margin-inline: 0; padding-inline-start: 0.8rem; border-inline-start: 2px solid var(--lv-line); white-space: pre-wrap; overflow-wrap: anywhere; }
+.lv-weekly-edit { display: grid; gap: 0.65rem; }
+.lv-weekly-edit > label { display: grid; gap: 0.2rem; }
+.lv-weekly-edit fieldset label { display: block; }

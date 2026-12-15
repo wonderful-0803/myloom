@@ -66,6 +66,11 @@ export function executionTarget(ticket: Ticket): ExecutionTarget {
       && typeof target.environmentId === 'string' && target.environmentId.trim()
       && typeof target.workspaceId === 'string' && target.workspaceId.trim())
       return { kind: 'runner', environmentId: target.environmentId, workspaceId: target.workspaceId }
+    if (target.kind === 'codex-worker' && 'deviceId' in target && 'selection' in target && 'owner' in target
+      && typeof target.deviceId === 'string' && target.deviceId.trim()
+      && typeof target.selection === 'string' && target.selection.trim()
+      && typeof target.owner === 'string' && /^ou_[A-Za-z0-9]+$/.test(target.owner))
+      return { kind: 'codex-worker', deviceId: target.deviceId, selection: target.selection, owner: target.owner }
   }
   throw new ExecutionUnavailable('Invalid execution target; local fallback is forbidden')
 }

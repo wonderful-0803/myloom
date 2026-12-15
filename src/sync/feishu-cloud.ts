@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { SyncDatabase } from './database.ts'
 import { SyncHub } from './hub.ts'
-import { hash, id, name, Note, Snapshot, SyncError, type Revision } from './model.ts'
+import { hash, id, name, Note, Snapshot, SyncError, type Revision, type SyncSnapshot } from './model.ts'
 import type { DrivePort, DriveEntry, DriveIdentity } from './feishu-drive.ts'
 import type { SyncTransport } from './client.ts'
 
@@ -98,7 +98,7 @@ export class FeishuCloud implements SyncTransport {
         if(next.length!==1)throw new SyncError(409,'同一来源会话存在缺失或并行批次，已保留原文并停止自动合并。')
         const v=next[0]!;remaining.delete(v.id);v.messages.forEach(m=>messages.set(m.id,m))
         if(messages.size>20_000||[...messages.values()].reduce((sum,m)=>sum+m.text.length,0)>2_000_000)throw new SyncError(413,'同步会话超过文字覆盖上限。')
-        const snapshot=Snapshot.parse({session:v.session,title:v.title,messages:[...messages.values()].sort((a,b)=>a.at-b.at||a.id.localeCompare(b.id)),coverage:v.coverage})
+        const snapshot:SyncSnapshot={session:v.session,title:v.title,messages:[...messages.values()].sort((a,b)=>a.at-b.at||a.id.localeCompare(b.id)),coverage:v.coverage}
         if(hash(JSON.stringify(snapshot))!==v.hash)throw new SyncError(409,'会话合并哈希不匹配，未提供不完整上下文。')
         latest={...snapshot,id:v.id,project:projectId,device:v.device,hash:v.hash,at:v.at};parent=v.id
       }

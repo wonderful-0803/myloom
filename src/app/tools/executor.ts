@@ -16,6 +16,7 @@ import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 import { groupWorkspace } from '../../group-mode.ts'
 import { KV } from '../../kv.ts'
 import { checkWritingFinal } from '../../worker-team.ts'
+import { workSummaryMode } from '../../work-summary.ts'
 import { DocumentOutputSchema, finalDocument, recordingDocument } from '../../document-format.ts'
 import { generateDocument } from '../../documents.ts'
 import { checkRecordingMinutes } from '../../meeting-minutes.ts'
@@ -142,7 +143,10 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         const body = file?.body ?? args.summary
         if (args.state === 'ready') {
           if (recording) checkRecordingMinutes(body)
-          else checkWritingFinal(role, body)
+          else {
+            const origin = host.resources.store.triggers.get(current.origin.triggerId)
+            checkWritingFinal(role, body, workSummaryMode(current, role, origin?.text ?? ''))
+          }
         }
         const document = output ? await generateDocument(current.title, body, output, signal) : undefined
         signal.throwIfAborted()

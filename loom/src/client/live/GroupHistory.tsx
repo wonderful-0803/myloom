@@ -1,7 +1,8 @@
 import React, { useEffect, useId, useState } from 'react';
 import type { LoomGroupHistory, LoomGroupHistoryPage } from '../../../../src/app/loom-types';
+import { Icon } from '../components/Icon';
 import { enc, message } from './api';
-import { useWorkspace, useWorkspaceRequest } from './context';
+import { useRecordWorkspace, useWorkspaceRequest } from './context';
 import { Alert, Empty, Sheet } from './ui';
 
 const path = '/group-history';
@@ -9,28 +10,39 @@ const toShanghai = (value: string) => new Date(Date.parse(value) + 8 * 3_600_000
 const shanghaiTime = (value: string) => Date.parse(value + '+08:00');
 
 export function GroupHistoryButton() {
-  const { data, go } = useWorkspace();
+  const { data } = useRecordWorkspace();
   const [openChat, setOpenChat] = useState<string>();
+  const group = data.workspace?.group;
+  if (!data.workspace?.historyAvailable || !group) return null;
+  return <>
+    <button type="button" className="lv-btn lv-action-control" aria-haspopup="dialog" onClick={() => setOpenChat(group.chatId)}>
+      <Icon name="history" size={16} />补读历史
+    </button>
+    {openChat === group.chatId && <GroupHistoryDialog onClose={() => setOpenChat(undefined)} />}
+  </>;
+}
+
+export function GroupHistoryDialog({ onClose, centered = false }: { onClose(): void; centered?: boolean }) {
+  const { data, go } = useRecordWorkspace();
   const workspace = data.workspace;
   if (!workspace?.historyAvailable || !workspace.group) return null;
   const { group } = workspace;
   const manager = group.masters.find(member => member.id === workspace.operator)?.name;
-  const close = () => setOpenChat(undefined);
-  const viewHistory = () => { close(); go('inbox', { view: 'history' }); };
-  return <>
-    <button type="button" className="lv-btn" aria-haspopup="dialog" onClick={() => setOpenChat(group.chatId)}>补读历史</button>
-    {openChat === group.chatId && (workspace.canManage
-      ? <GroupHistoryForm key={group.chatId} name={group.name} onClose={close} onView={viewHistory} />
-      : <Sheet title="补读群聊历史" eyebrow={group.name} kind="dialog" onClose={close}
-        actions={<button type="button" className="lv-btn is-primary" onClick={viewHistory}>查看历史消息</button>}>
-        <p>请联系{manager ? <>工作空间管理员 <strong>{manager}</strong></> : '本群工作空间管理员'}选择时间范围并开始补读。</p>
-      </Sheet>)}
-  </>;
+  const viewHistory = () => { onClose(); go('inbox', { view: 'history' }); };
+  const title = centered ? '补读入群前历史' : '补读群聊历史';
+  return workspace.canManage
+    ? <GroupHistoryForm key={group.chatId} name={group.name} title={title} centered={centered} onClose={onClose} onView={viewHistory} />
+    : <Sheet title={title} eyebrow={group.name} kind="dialog" onClose={onClose}
+      actions={<button type="button" className="lv-btn is-primary" onClick={viewHistory}>查看历史消息</button>}>
+      <p>请联系{manager ? <>工作空间管理员 <strong>{manager}</strong></> : '本群工作空间管理员'}选择时间范围并开始补读。</p>
+    </Sheet>;
 }
 
-function GroupHistoryForm({ name, onClose, onView }: { name: string; onClose(): void; onView(): void }) {
+function GroupHistoryForm({ name, title, centered, onClose, onView }: {
+  name: string; title: string; centered: boolean; onClose(): void; onView(): void;
+}) {
   const request = useWorkspaceRequest();
-  const { locked, refresh } = useWorkspace();
+  const { locked, refresh } = useRecordWorkspace();
   const [view, setView] = useState<LoomGroupHistory>();
   const [start, setStart] = useState('');
   const [end, setEnd] = useState('');
@@ -76,18 +88,21 @@ function GroupHistoryForm({ name, onClose, onView }: { name: string; onClose(): 
     finally { setSubmitting(false); }
   }
 
-  return <Sheet title="补读群聊历史" eyebrow={name} onClose={onClose}
-    actions={<>{latest && latest.state !== 'running' && <button type="button" className="lv-btn" onClick={onView}>查看历史消息</button>}
+  return <Sheet title={title} eyebrow={name} kind={centered ? 'dialog' : 'drawer'} className={centered ? 'lv-history-dialog' : ''} onClose={onClose}
+    actions={<>{centered && <button type="button" className="lv-btn" onClick={onClose}>取消</button>}
+    {latest && latest.state !== 'running' && <button type="button" className="lv-btn" onClick={onView}>查看历史消息</button>}
     <button type="submit" form={formId} className="lv-btn is-primary" disabled={!valid || locked || submitting || running}>
       {submitting ? '正在提交…' : running ? '正在补读…' : '开始补读'}
     </button></>}>
     <form id={formId} className="lv-stack" onSubmit={submit}>
       <p>选择接入 Loom 前的时间段（北京时间）。如果飞书向 Friday 开放了入群前的消息，也可补读其中的文字和富文本。</p>
       <p className="lv-fine">补读的消息供本群新任务和记忆引用。历史消息不会触发旧任务。</p>
-      <label className="lv-field">开始时间<input className="lv-input" type="datetime-local" step="1" required max={max || undefined}
-        value={start} onChange={event => setStart(event.target.value)} disabled={!view || running || submitting} /></label>
-      <label className="lv-field">结束时间<input className="lv-input" type="datetime-local" step="1" required max={max || undefined}
-        value={end} onChange={event => setEnd(event.target.value)} disabled={!view || running || submitting} /></label>
+      <div className="lv-history-dates">
+        <label className="lv-field">开始时间<input className="lv-input" type="datetime-local" step="1" required max={max || undefined}
+          value={start} onChange={event => setStart(event.target.value)} disabled={!view || running || submitting} /></label>
+        <label className="lv-field">结束时间<input className="lv-input" type="datetime-local" step="1" required max={max || undefined}
+          value={end} onChange={event => setEnd(event.target.value)} disabled={!view || running || submitting} /></label>
+      </div>
       {start && end && !valid && <Alert tone="error">开始时间须早于结束时间，且结束时间须在 Loom 接入时间以内。</Alert>}
       {!view && !error && <p role="status">正在读取群配置…</p>}
       {error && <Alert tone="error">{error}</Alert>}

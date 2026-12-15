@@ -1,4 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useId, useRef, useState } from 'react';
+import { guideRoundQuery } from '../../../../src/app/loom-guide';
 import { message, scopedApi } from './api';
 import { startLiveSync } from '../live-sync';
 import { Sheet } from './ui';
@@ -18,7 +19,7 @@ export function useGuideRound(enabled: boolean) {
   const put = useCallback((key: string) => {
     if (pending.current?.key===key) return pending.current.saved;
     const abort = new AbortController(), timeout = window.setTimeout(() => abort.abort(),4500);
-    const saved = portal<GuideStatus>('/workbench/personal/dismiss-guide','POST',{ guideKey:key },abort.signal).then(next => {
+    const saved = portal<GuideStatus>('/workbench/personal/dismiss-guide'+guideRoundQuery,'POST',{ guideKey:key },abort.signal).then(next => {
       setStatus(current => current?.guideKey===key ? next : current);
       try { localStorage.removeItem(receiptKey(key)); } catch { /* Server owns the receipt. */ }
       return true;
@@ -34,18 +35,18 @@ export function useGuideRound(enabled: boolean) {
     if (!enabled) return;
     let retry: number | undefined;
     const live = startLiveSync({
-      load: signal => portal<GuideStatus>('/workbench/personal/guide','GET',undefined,signal),
+      load: signal => portal<GuideStatus>('/workbench/personal/guide'+guideRoundQuery,'GET',undefined,signal),
       value: next => {
         window.clearTimeout(retry);
         setStatus(current => current?.guideKey===next.guideKey && current.guideSeen ? current : next);
       },
       error: () => {
         window.clearTimeout(retry);
-        retry = window.setTimeout(() => { void live.refresh(); },5000);
+        retry = window.setTimeout(refresh,5000);
       },
       interval:60_000,timeout:8000,
     });
-    const refresh = () => { void live.refresh(); };
+    const refresh = () => { if (!document.hidden) void live.refresh(); };
     window.addEventListener('online',refresh);
     window.addEventListener('pageshow',refresh);
     return () => {
@@ -103,7 +104,7 @@ export function UsageGuide({ onStart, onClose }: { onStart(): void; onClose(): P
     try { await onClose(); } catch (cause) { setError(message(cause)); }
     finally { setBusy(false); }
   };
-  return <Sheet kind="dialog" title={copy.welcome} onClose={() => void close()} actions={<>
+  return <Sheet kind="dialog" className="lv-guide-welcome" title={copy.welcome} onClose={() => void close()} actions={<>
     <button type="button" className="lv-link" disabled={busy} onClick={() => void close()}>{copy.skip}</button>
     <button type="button" className="lv-btn is-primary" disabled={busy} onClick={onStart}>{copy.start}</button>
   </>}>

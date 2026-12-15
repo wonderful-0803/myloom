@@ -58,6 +58,30 @@ pnpm --dir desktop build:macos arm64
 
 `scripts/package-macos.cjs` 使用固定版本 Electron 和 Packager，从显式文件清单暂存客户端，生成 ICNS／菜单栏图标，再验证二进制架构和本地签名，通过系统 `ditto` 制作保留应用元数据的 ZIP。脚本在非 macOS 环境拒绝运行，避免省略签名及原生验证。仓库工作流在独立 arm64、Intel macOS runner 上构建，权限仅 `contents: read`，只上传 ZIP、校验及空白首次启动证据；不注入个人配置、不启动 Harness／机器人、不调用付费模型。完整业务联调仍须在目标 Mac 配置后验收。
 
+## 公司工作台的个人 Agent 连接器
+
+Windows 11 x64 和 Apple Silicon Mac（macOS 13 起）使用同一个 Loom 桌面客户端的连接器模式。此模式由公司的现有飞书工作台派单，使用本机 Codex 处理文字任务。桌面托盘或菜单栏显示连接器状态。结果通过 Loom 发回原飞书话题。
+
+### 安装和连接
+
+1. 在这台电脑运行 `codex --version` 和 `codex login status`。当前连接器适配 Codex CLI `0.173.0-alpha.4.1`，可通过 `npm install -g @openai/codex@0.173.0-alpha.4.1` 安装。连接器沿用 CLI 现有的 ChatGPT 文件登录与账号可用的模型。需要登录时，在终端使用 `codex login`。
+2. 从已核验的公司内测包打开 Loom。Windows 安装时由 IT 在管理员 PowerShell 中运行一次 `resources\app\windows-agent-network.ps1`。以另一管理员账号执行时用 `-UserSid` 指定实际使用者的 SID，可让使用者用 `whoami /user` 查看。安装脚本仅配置该使用者的 Loom AppContainer 规则。可以用同一脚本的 `-Remove` 撤销。
+3. 工作空间负责人在飞书打开已接入的群，进入「偏好设置 → 个人 Agent → 连接 Codex」。在电脑弹窗核对工作群和飞书账号，再确认连接。桌面端会先核验本机隔离和模型连通性。
+4. 返回工作台刷新设备状态，显示在线后选择「启用群任务派发」。在原话题查看结果。需要恢复之前的执行方式时，选择「切回默认 Worker」。
+
+连接器使用独立的运行目录。Windows 通过 DPAPI 保存 Loom 设备凭据与回执，macOS 使用系统钥匙串保护。Codex 本身的原配置文件继续由 CLI 管理。每轮都使用一个空工作目录以及固定的模型出口，盒子只接收工作结果和回执。原始 CLI 认证文件始终留在本机，Windows 在受限目录内暂存本轮使用的副本，退出或重新启动连接器时清理。
+
+### 内测打包和验收
+
+配置 `LOOM_DESKTOP_WORKBENCH_ORIGIN` 为公司现有工作台的 HTTPS 来源，保留非默认端口。内网 CA 可通过 `LOOM_DESKTOP_WORKBENCH_CA_FILE` 附带公开 PEM 证书。先在仓库根目录运行 `pnpm build`。
+
+- Windows 在 x64 Visual Studio Developer PowerShell 安装桌面依赖，运行 `pnpm desktop:build:windows`。包名带 `personal-agent-windows-x64`。防火墙策略需允许安装脚本列明的 AppContainer 规则生效。
+- macOS 安装 Xcode Command Line Tools 和桌面依赖，运行 `pnpm --dir desktop build:macos arm64`。包名带 `personal-agent-macos-arm64`，附内测签名和校验文件。
+
+开发时可在目标机器上先运行 `node desktop/scripts/package-personal-agent.cjs` 编译本机辅助进程，再运行 `pnpm desktop:start -- --personal-agent-connector`。连接器模式复用 `40765` 本机配对端口。Windows 模型中转另用本机 `40766`，仅监听回环。
+
+真机验收应包括原生打包和常规用户权限启动、CLI 现有登录、本机确认／拒绝、离线重连、运行中退出／接管、隔离失败时停派，以及一条飞书任务在原话题交付。Windows 核对专用规则被移除或禁用时配对失败。Mac 核对钥匙串、Seatbelt 与进程退出。本地代码验证和各平台原生验收分别记录。Antigravity 和 Gemini 的桌面接入等待两端 Codex 验收通过。
+
 ## 从零配置独立助手（0.2.0）
 
 打开新增的 **Loom · 独立助手** 应用／桌面快捷方式，或在原客户端连接页选择“从零配置一个独立助手”。独立入口使用 `--setup-experience`，有单独的桌面偏好、单实例锁和窗口类别；原客户端可以继续打开原任务库。
@@ -82,6 +106,7 @@ Linux 上每次体验的本机记录在 `~/.config/luxi-loom-first-run/`，助�
 - 托盘：打开任务／交付物、查看连接状态、退出客户端或明确停止助手。
 - “退出 Loom（助手继续运行）”：只退出桌面程序，后台任务继续。
 - “停止助手并退出…”：原生确认后调用现有服务的安全停止，不强杀；停止未确认则保留界面。下次启动仍尊重手动停止，只有本人点击“启动本机助手”才恢复。
+  Linux 用进程当前目录和 `ss` 核对回环监听归属，macOS 用 `lsof` 核对。归属核验通过后，即使工作空间接口故障也可以停止。
 - 桌面提醒默认关闭，可在连接页打开；仅对本次运行中观察到的任务完成或需要处理状态提醒，不补发历史通知。
 - 导出 TXT / Markdown 使用系统文件保存对话框，仍只读取原来的固定报告版本。
 

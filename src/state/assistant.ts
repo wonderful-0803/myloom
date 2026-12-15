@@ -11,6 +11,7 @@ import { control, settleHeld } from './controls.ts'
 import { hash } from './hash.ts'
 import { AccessDenied } from './access.ts'
 import { StateConflict } from './ports.ts'
+import { deniedRequest, groupRequestFeedbackKey, namedGroupRequest } from './group-request.ts'
 
 interface Response {
   trigger: Trigger; request: { action: string; ticketId?: string; revision?: number }
@@ -30,6 +31,20 @@ export class DurableAssistant {
     if (await tx.get('source-state', id)) return
     await tx.put<Response>('source-state', id, { trigger, request: { action: 'connector' }, text, status: 'queued', fingerprint: hash(trigger), ...(relation ? { relation } : {}) }, 0, { relation })
     await tx.jobs.enqueue('product.assistant', key, { id })
+  }
+  async queueGroupDenial(tx: StateTransaction, trigger: Trigger) {
+    const key = groupRequestFeedbackKey(trigger.id), id = `response/${key}`
+    await this.authorizeResponse(tx, trigger, 'group-permission')
+    await tx.put('source-state', key, deniedRequest, 0)
+    await tx.put<Response>('source-state', id, { trigger, request: { action: 'group-permission' }, text: deniedRequest.text,
+      status: 'queued', fingerprint: hash(trigger) }, 0)
+    await tx.jobs.enqueue('product.assistant', key, { id })
+  }
+  private async authorizeResponse(tx: StateTransaction, trigger: Trigger, action: string) {
+    if (action !== 'group-permission') return this.options.access.source(tx, trigger.actor.id, trigger)
+    const { access, botName } = this.options, { group, installation } = await access.configuration(tx)
+    if (!group || !namedGroupRequest(trigger, botName)) throw new AccessDenied('Group permission response is out of scope')
+    await access.source(tx, installation.operator, trigger)
   }
   async receive(trigger: Trigger, lease: SessionLease): Promise<boolean> {
     try { return await this.receiveCommand(trigger, lease) }
@@ -118,7 +133,7 @@ export class DurableAssistant {
     const saved = await store.transaction(scope, async tx => {
       const row = await tx.get<Response>('source-state', id)
       if (!row) throw new StateConflict('Missing assistant response')
-      await access.source(tx, row.value.trigger.actor.id, row.value.trigger)
+      await this.authorizeResponse(tx, row.value.trigger, row.value.request.action)
       if (row.value.status === 'sending') {
         if (row.value.file) { const fence = await control(tx, row.value.file.subject), op = fence.value.operations.find(op => op.id === operation); if (op) op.status = 'unknown'; await tx.put('control', row.value.file.subject, fence.value, fence.revision) }
         await tx.put('source-state', id, { ...row.value, status: 'unknown' }, row.revision, { relation: row.value.relation }); return undefined
@@ -129,7 +144,7 @@ export class DurableAssistant {
     const file = saved.file ? await artifacts.read(saved.trigger.actor.id, saved.file.subject, saved.file.version, true) : undefined
     await job.assertCurrent()
     await store.transaction(scope, async tx => {
-      await access.source(tx, saved.trigger.actor.id, saved.trigger)
+      await this.authorizeResponse(tx, saved.trigger, saved.request.action)
       if (file) await access.artifact(tx, saved.trigger.actor.id, file.manifest.subject, 'read', file.manifest)
       const row = (await tx.get<Response>('source-state', id))!
       if (row.value.status !== 'queued') throw new StateConflict('Assistant response changed')

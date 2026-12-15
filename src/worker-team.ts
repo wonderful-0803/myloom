@@ -3,11 +3,13 @@ import { marked, type Token } from 'marked'
 import { z } from 'zod'
 import type { Ticket } from './core/index.ts'
 import { GROUP_BRIEF_RULE } from './group-mode.ts'
+import { isWorkSummaryRequest, workSummaryInstructions, workSummaryLengthIssue, type WorkSummaryMode } from './work-summary.ts'
 
 interface SessionTools {
   section(text: string): void
   tool<S extends z.ZodType>(name: string, description: string, schema: S, execute: (input: z.infer<S>, signal: AbortSignal) => Promise<unknown>): void
   transcribe?(signal: AbortSignal): Promise<unknown>
+  workSummary?: WorkSummaryMode
 }
 interface Specialist {
   label: string
@@ -29,6 +31,9 @@ function authorNotes(draft: string) {
     return /^(?:可直接(?:复制|转发|发送)(?:给.{1,8}?)?的?(?:通知|文案|正文)|(?:以下|下面)(?:是|为)(?:可直接(?:使用|发送)的)?(?:通知正文|最终文案)|(?:通知)?正文如下)/.test(text)
       || /(?:经|已用|已通过)\s*loom_review_copy|loom_review_copy\s*自查|trigger\/[a-f0-9]{32}\b/i.test(text)
       || /^(?:说明|备注|注)[：:]\s*(?:正文|文案|本文|以上内容|本通知).{0,20}(?:触发消息|所给材料|提供的.{0,6}信息|没有添加|仅使用|仅取自)/.test(text)
+      || /^(?:正文|这份文稿)(?:只|仅)(?:用了?|使用了?)(?:你|您)(?:给|提供)/.test(text)
+      || /^[（(]?(?:日期栏|签发日期|落款|文号)[：:]\s*(?:如需|如有需要)/.test(text)
+      || /^[（(]材料中未提供(?:发文单位|抬头|落款|签发日期|文号).{0,100}(?:签发前|正式发文前|以上正文)/.test(text)
       || /^(?:写作说明|交付说明|自查(?:结果|记录))[：:]/.test(text)
   })
 }
@@ -58,15 +63,18 @@ function reviewStructure(draft: string): string[] {
   if (parallelItems) hints.push('检查多条并列事项是否共用字段。负责人、截止日期、状态等可以放进同一张表。')
   return hints
 }
-export function checkWritingFinal(role: string | undefined, draft: string) {
-  if (role !== 'writing') return
+export function checkWritingFinal(role: string | undefined, draft: string, workSummary?: WorkSummaryMode) {
+  if (role !== 'writing' && !workSummary) return
   if (authorNotes(draft)) throw new Error('删掉整段写作说明，包括“可直接发送的正文如下”、内部消息编号、字数和工具自查。只提交读者要看的文字。')
   if (stockFrame(draft)) throw new Error('请直接提交给读者的正文。删掉助手的应答开场或客套结尾，保留原材料里的事实和引语。')
   if (looksLikeUnrenderedTable(marked.lexer(draft, { gfm: true }))) throw new Error(tableHint)
+  const issue = workSummaryLengthIssue(draft, workSummary)
+  if (issue) throw new Error(issue)
 }
 const plugins = {
   writing: { label: '文案写作', setup(session) {
-    session.section(documentStyle + '\n用具体动作和自然表达。通知用“# 标题”开头。交稿前删掉任何结尾复述、内部编号和自查文字。')
+    session.section(documentStyle + '\n用具体动作和自然表达。通知用“# 标题”开头。交稿前删掉任何结尾复述、内部编号和自查文字。'
+      + (session.workSummary ? '\n' + workSummaryInstructions(session.workSummary) : ''))
     session.tool('loom_review_copy', '检查正文的重复段落、长段落、表格机会、字数和套话。', copySchema, async input => {
       const characters = Array.from(input.draft).length
       const hints: string[] = []
@@ -75,6 +83,8 @@ const plugins = {
       if (jargon.length) hints.push('核对“' + jargon.join('、') + '”是否说清了具体动作，保留有明确含义的用词。')
       if ((input.draft.match(/首先|其次|再次|此外|与此同时|综上所述/g) ?? []).length >= 3) hints.push('连接词较密，试读一遍，删掉不影响意思的过渡。')
       hints.push(...reviewStructure(input.draft))
+      const issue = workSummaryLengthIssue(input.draft, session.workSummary)
+      if (issue) hints.push(issue)
       return { characters, hints, excess: input.character_limit ? Math.max(0, characters - input.character_limit) : null,
         placeholders: [...new Set(input.draft.match(/\{\{[^{}\n]{1,80}\}\}|\[(?:待填|待补充|TODO)[^\]\n]{0,40}\]|\bTBD\b/gi) ?? [])].slice(0, 20) }
     })
@@ -90,7 +100,8 @@ const plugins = {
     session.section(documentStyle + '\nInspect fields and units, set calculation and duplicate/missing-value rules, then calculate and cross-check totals with available tools. Lead with the result. Preserve reproducible inputs, exclusions and totals.')
   } },
   summary: { label: '群聊日报与周报', setup(session) {
-    session.section(summaryStyle + '\n按任务给定的时间范围读取当前授权范围内的材料。精简表达并保留可核对的来源。')
+    session.section(session.workSummary ? workSummaryInstructions(session.workSummary)
+      : summaryStyle + '\n按任务给定的时间范围读取当前授权范围内的材料。精简表达并保留可核对的来源。')
   } },
   general: { label: '通用执行', setup(session) {
     session.section('按任务授权完成交付，缺资料时请求补充。')
@@ -107,7 +118,7 @@ function fromText(text: string): SpecialistId | undefined {
   if (/数据(?:汇总|分析)|按.{1,16}(?:统计|聚合|求和)|aggregate|data analysis/i.test(text)) return 'data'
   if (/调研|资料(?:检索|查阅)|research|literature review/i.test(text)) return 'research'
   if (/日报|周报|项目周总结|daily summary|weekly report/i.test(text)) return 'summary'
-  if (/工作总结/.test(text)) return 'writing'
+  if (isWorkSummaryRequest(text)) return 'writing'
 }
 export function selectSpecialist(ticket: Pick<Ticket, 'title' | 'mandate'>, recording: boolean, sourceText = ''): SpecialistId {
   if (recording) return 'meeting'

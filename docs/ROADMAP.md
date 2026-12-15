@@ -123,6 +123,14 @@
 
 ### F1：多用户与共享空间
 
+2026-12-09 飞书工作台的个人 Agent 开放给已接入的群。设置入口按群可见，工作空间负责人单独连接设备和启用本群派发。`tests/state-contract/groups.spec.ts` 在 SQLite 和 PostgreSQL 核验授权、重启、结果交付与跨群隔离。
+
+2026-12-08 启动单群团队项目。群成员通过飞书身份共享项目进展和选定的 Agent 成果。发布、纠正与撤回推进同一项目版本。试点设定、客户端和验收见[团队项目工作包](work-packages/TEAM_PROJECT_CONTEXT.md)。
+
+2026-12-08 扩展单群试点。群管理员预授权自己的 Linux Codex Worker 后，Friday 沿用接单和任务控制规则，Loom 将文稿交付至原话题。个人 Codex 通过项目 MCP 提交本人选定的成果，经工作台确认后由 Loom 发往配置群。SQLite、隔离 PostgreSQL、真实 Codex 受管运行和合成飞书链路见[团队项目工作包](work-packages/TEAM_PROJECT_CONTEXT.md#用本机-codex-处理群任务)。
+
+2026-12-04 实施了单个 Friday 群话题的受管 Codex 只读入口。SQLite 和隔离 PostgreSQL 验证了员工身份、可见原文、一次性授权、撤销和重启。真实飞书权限与公司批准的模型出口待试点核验。[工作包与验收](work-packages/FRIDAY_CONTEXT_AND_CODEX.md)
+
 服务器试点进展：2026-11-06 已在真实 Ubuntu ARM 一体机部署独立 Loom 服务，验证模型工具调用、回环管理限制及异常恢复；指定群单主人无 @ 任务、报告附件、连续改稿和控制持久化已完成实际验收；真实多人场景仍待参加者配置后验证，见 [SERVER_DEPLOYMENT.md](SERVER_DEPLOYMENT.md)。这不改变下列完整目标的未完成状态。
 
 2026-11-06 本轮局部实现：`src/group-mode.ts` 与 `src/app/loom.ts` 提供模式与实际群成员选择，`feishu.ts`／`runtime.ts`／`policy.ts` 在后端识别主人并将普通讨论作为上下文；`artifacts.ts`、`resources.ts`、`sessions.ts` 和 `result-delivery.ts` 复核空间、来源、版本与原群目的地。共享 Router／Worker 不开放通用文件、CLI 或 Shell；模式切换更换调度会话，私人邮箱／同步／Codex 不进入共享群。`tests/group-mode.spec.ts` 和界面 `WorkspaceMode.test.tsx` 提供隔离链路证据。通用资源 ACL、行字段权限、跨来源信息流、留存管理及真实公司多人验收未完成，以下完整目标仍保持未勾选。
@@ -134,6 +142,8 @@
 - [ ] 为任务控制权、协同编辑和冲突处理定义负责人及可操作成员。
 
 ### F2：跨独立 Agent 委托
+
+2026-12-04 增加本机 Codex 启停验证脚本。通过真实 CLI 和合成响应核验轮次中断及整组退出。设备登记、派发和续约联动继续按[工作包](work-packages/FRIDAY_CONTEXT_AND_CODEX.md)验收。
 
 - [ ] 以明确委托交换必要信息，默认不传递完整会话、私人记忆或凭据。
 - [ ] 委托记录请求方、代表用户、目标、授权依据、资源范围、允许动作、结果接收者和有效期。

@@ -2,6 +2,7 @@ import { createContext, useEffect, useState, type ReactNode } from 'react';
 import { api, message } from './api';
 import { GroupSpaces } from './GroupSpaces';
 import { OpenGuide, GuideLauncher, UsageGuide, GroupModeHelp, GuidePracticeContext, useGuideRound } from './UsageGuide';
+import { ReleaseAnnouncement } from './Releases';
 import type { PracticePage } from './usage-guide-copy';
 import { Alert, Panel } from './ui';
 import { memoryEnabled, PersonalMemoryPanel } from './Memory';
@@ -47,13 +48,13 @@ export function EmployeeEntry({ children }: { children: ReactNode }) {
     setGuideOpen(false);
   }, [practice, round.key]);
   const setup = query.has('setup'), mine = query.get('installation') === 'mine';
-  const boardView = summaryEnabled() && pageHash === '#board';
-  const redirect = !boardView && !personal && !setup && !mine && !query.has('workspace') ? status?.spaceId : undefined;
+  const standalone = pageHash==='#about' || summaryEnabled() && pageHash==='#board';
+  const redirect = !standalone && !personal && !setup && !mine && !query.has('workspace') ? status?.spaceId : undefined;
   useEffect(() => {
     if (practice) return;
     if (redirect) enter(redirect, true, location.hash.slice(1) || 'workspaces');
-    else if (!boardView && mine && status?.admissionRole && status.phase !== 'workspace') location.replace('/orchestrator/loom/');
-  }, [redirect, mine, status, practice, boardView]);
+    else if (!standalone && mine && status?.admissionRole && status.phase !== 'workspace') location.replace('/orchestrator/loom/');
+  }, [redirect, mine, status, practice, standalone]);
   const showGuide = !!round.key && !practice && !redirect && (guideOpen || !round.seen);
   const workspace = mine ? status?.spaceId : status?.sharedSpaceId;
 
@@ -78,9 +79,11 @@ export function EmployeeEntry({ children }: { children: ReactNode }) {
   return <OpenGuide.Provider value={round.key ? () => setGuideOpen(true) : undefined}>
     {personal ? <div className="lv-app"><header className="lv-top"><div className="lv-top-in">
       <a className="lv-brand" href={location.pathname}><img src={logo} width="30" height="30" alt="" />Loom<i>.</i></a>
-    </div></header><main className="lv-main"><div className="lv-head"><h1>个人空间</h1><GuideLauncher /></div><PersonalMemoryPanel /></main></div>
-    : status && !setup && !redirect && (workspace || boardView) ? <HasPersonalWorkspace.Provider value={status.phase === 'workspace'}>{children}</HasPersonalWorkspace.Provider> : <div className="lv-app"><header className="lv-top"><div className="lv-top-in"><strong className="lv-brand"><img src={logo} width="30" height="30" alt="" />Loom<i>.</i></strong></div></header>
-    <main className="lv-main lv-setup"><h1>连接你的工作空间</h1>
+    </div></header><main className="lv-main"><div className="lv-head"><h1>个人空间</h1><div className="lv-actions">
+      <GuideLauncher />
+    </div></div><PersonalMemoryPanel /></main></div>
+    : status && !setup && !redirect && (workspace || standalone) ? <HasPersonalWorkspace.Provider value={status.phase === 'workspace'}>{children}</HasPersonalWorkspace.Provider> : <div className="lv-app"><header className="lv-top"><div className="lv-top-in"><strong className="lv-brand"><img src={logo} width="30" height="30" alt="" />Loom<i>.</i></strong></div></header>
+    <main className="lv-main lv-setup"><div className="lv-head"><h1>连接你的工作空间</h1></div>
       {status?.admissionRole && !(setup && status.admissionRole === 'administrator') ? <>
         {status.admissionRole === 'administrator' ? (!showGuide && <GroupSpaces onboarding />) : <Panel title="使用公司机器人 Friday">
           <p>{status.admissionRole === 'unavailable' ? '暂时无法从飞书核验应用管理员。请联系 Friday 的所有者检查读取应用协作者的权限，稍后重新检查。' : '内测期间由 Friday 应用管理员接入工作群。要使用已有工作群，请联系该工作空间的管理者，将你加入任务授权成员名单。'}</p>
@@ -90,9 +93,11 @@ export function EmployeeEntry({ children }: { children: ReactNode }) {
       {status?.sharedSpaceId && <button className="lv-link" onClick={() => enter(status.sharedSpaceId!, false)}>进入已加入的工作空间</button>}
       {status && summaryEnabled() && <a className="lv-btn" href="/orchestrator/loom/#board">打开个人看板</a>}
       {memoryEnabled() && <a className="lv-btn" href="?personal=1">打开个人空间</a>}
+      {status && !setup && <a className="lv-btn" href="#about">版本信息</a>}
       {!showGuide && <GuideLauncher />}
     </main></div>}
     {showGuide && <UsageGuide key={round.key} onStart={startPractice} onClose={closeGuide} />}
+    <ReleaseAnnouncement enabled={!!status && round.seen && !showGuide && !redirect && !setup && pageHash!=='#about'} />
   </OpenGuide.Provider>;
 }
 

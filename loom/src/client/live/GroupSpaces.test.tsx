@@ -23,10 +23,38 @@ it('loads the directory only on the workspace page once a group is selected', as
   await act(async () => root.render(<GroupSpaces visible={false} />));
   expect(host.textContent).toBe(''); expect(api).not.toHaveBeenCalled();
   await act(async () => root.render(<GroupSpaces visible />));
-  expect(host.querySelector('select')?.value).toBe(id);
+  expect(host.querySelector('[role="combobox"]')?.textContent).toBe('Group A');
   expect(vi.mocked(api).mock.calls.map(call => call[0])).toEqual(['/workspaces']);
   await act(async () => root.render(<GroupSpaces visible={false} />));
-  expect(host.querySelector('select')).toBeNull();
+  expect(host.querySelector('[role="combobox"]')).toBeNull();
+});
+
+it('previews groups with the keyboard and only switches workspace after selection', async () => {
+  const second = '22222222-2222-4222-8222-222222222222';
+  vi.mocked(api).mockResolvedValue({ ...directory, groups: [
+    directory.groups[0], { ...directory.groups[0], spaceId: second, chatId: 'oc_b', name: 'Group B' },
+  ] });
+  await act(async () => root.render(<GroupSpaces />));
+  const picker = host.querySelector<HTMLButtonElement>('[role="combobox"]')!;
+  const key = (name: string) => act(async () => {
+    picker.dispatchEvent(new KeyboardEvent('keydown', { key: name, bubbles: true, cancelable: true }));
+  });
+  picker.focus();
+  await key('ArrowDown');
+  expect(picker.getAttribute('aria-expanded')).toBe('true');
+  expect(document.getElementById(picker.getAttribute('aria-activedescendant')!)?.textContent).toBe('Group A');
+  await key('End');
+  expect(document.getElementById(picker.getAttribute('aria-activedescendant')!)?.textContent).toBe('Group B');
+  expect(new URLSearchParams(location.search).get('workspace')).toBe(id);
+  await key('Escape');
+  expect(picker.getAttribute('aria-expanded')).toBe('false');
+  expect(document.activeElement).toBe(picker);
+  await key('ArrowDown');
+  await key('ArrowDown');
+  await key('Enter');
+  expect(new URLSearchParams(location.search).get('workspace')).toBe(second);
+  expect(location.hash).toBe('#workspaces');
+  expect(picker.getAttribute('aria-expanded')).toBe('false');
 });
 async function setChat(value: string) {
   if (button('手动输入')) await act(async () => button('手动输入').click());

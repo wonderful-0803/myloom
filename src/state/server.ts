@@ -16,6 +16,11 @@ import { CliFeishuWire, feishuDelivery } from './feishu-cli.ts'
 import { DurableFeishuSource } from './feishu.ts'
 import type { FeishuWire } from './feishu.ts'
 import { productHttp } from './http.ts'
+import { SharedContext, type SharedContextPilot } from './shared-context.ts'
+import { TeamProjects, teamProjectDeliveryJob, teamProjectFeishuJob, type TeamProjectsProfile } from './team-projects.ts'
+import { CodexWorkers } from './codex-workers.ts'
+import type { CodexWorkerDirectory } from './codex-worker-directory.ts'
+import { GroupAgentAccess } from './group-agent-access.ts'
 import { PostgresStateStore } from './postgres.ts'
 import { StateProduct } from './product.ts'
 import { DurableResults } from './results.ts'
@@ -31,7 +36,9 @@ import { z } from 'zod'
 import { DeviceGateway, GatewayRequestLedger, MultiScopeGatewayDirectory, MultiScopeGatewayLedgerBackend, StateGatewayDirectory, StateGatewayLedgerBackend } from '../execution/gateway.ts'
 import { TlsGatewayServer } from '../execution/tls.ts'
 import { loadGatewayTlsMaterial, loadOrCreateGatewayIdentity } from '../execution/gateway-config.ts'
-import { CompanyRemoteExecution, type RemoteExecutionProfile } from '../execution/company.ts'
+import { CompanyRemoteExecution, requestsRunner, type RemoteExecutionProfile } from '../execution/company.ts'
+import { key, type EngineOptions, type Trigger } from '../core/index.ts'
+import { acceptedRequest, groupRequestFeedbackKey, incompleteRequest, namedGroupRequest, taskEntryPath, unavailableRequest } from './group-request.ts'
 import { GROUP_BRIEF_RULE } from '../group-mode.ts'
 import { WorkbenchBotService } from './workbench.ts'
 import type { WorkbenchHttpControl } from './workbench.ts'
@@ -66,6 +73,7 @@ export class CompanyGatewayHost {
   get address() { return { host: this.options.host, port: this.options.port } }
 }
 export interface CompanyServerOptions {
+  personalInstallation?: boolean
   scope: StateScope; installationId: string; databaseUrl?: string; store?: StateStore; blobRoot: string; scratch: string; assets: string
   origin: string; port: number; cli: string; appSecret?: () => Promise<string>
   backend(services: Omit<NativeOptions, 'context'>): Promise<CompanyBackend>
@@ -78,6 +86,9 @@ export interface CompanyServerOptions {
   /** Private directory for bot secrets collected by the Workbench binding wizard. */
   botSecretRoot?: string
   contextResearchSince?: string
+  sharedContext?: SharedContextPilot
+  teamProjects?: TeamProjectsProfile
+  workerDirectory?: CodexWorkerDirectory
   gateway?: CompanyGatewayOptions
   gatewayHost?: CompanyGatewayHost
   /** Explicit opt-in profile for routing accepted company tasks to one paired read-only Runner. */
@@ -89,6 +100,7 @@ function within(parent: string, child: string) { const path = relative(parent, c
 /** Runs product HTTP, native execution and one installed Feishu source against the same persistent stores. */
 export class CompanyServer {
   memoryWorkflow?: MemoryWorkflow
+  private unregisterWorker?: () => void
   groupSummary<T>(input: import('./group-summaries.ts').SummaryTurn<T>) {
     if (!this.backend.groupSummary) throw new StateConflict('拾序尚未启用。')
     return this.backend.groupSummary(input)
@@ -120,7 +132,7 @@ export class CompanyServer {
   private constructor(private options: CompanyServerOptions, readonly store: StateStore, readonly access: ProductAccess,
     artifacts: DurableArtifacts, results: DurableResults, runtime: AsyncTaskRuntime, product: StateProduct, sessions: ProductSessions,
     private source: DurableFeishuSource, private backend: CompanyBackend, gateway: DeviceGateway | undefined, workbench: WorkbenchHttpControl,
-    private tlsGateway?: TlsGatewayServer, private gatewayHost?: CompanyGatewayHost) {
+    private tlsGateway?: TlsGatewayServer, private gatewayHost?: CompanyGatewayHost, readonly teamProjects?: TeamProjects) {
     this.artifacts = artifacts; this.results = results; this.runtime = runtime; this.product = product; this.sessions = sessions; this.gateway = gateway; this.workbench = workbench
   }
   static async open(input: CompanyServerOptions): Promise<CompanyServer> {
@@ -141,7 +153,7 @@ export class CompanyServer {
           !source.ownerOnly || !source.directMessages || source.chats.length || source.otherChats !== 'none') throw new AccessDenied('Direct workspace requires an isolated verified owner')
         access.direct = options.direct
       } else if (!config.group) throw new AccessDenied('Company entry requires the existing explicitly authorized single-group workspace; personal desktop Runtime remains separate')
-      const contextResearch = options.contextResearchSince ? new LiveContextResearch(access, options.contextResearchSince) : undefined
+      const contextResearch = config.group ? new LiveContextResearch(access, options.contextResearchSince ?? config.group.since, !!options.contextResearchSince) : undefined
       const workspaceMemory = config.group && options.workspaceMemory ? new WorkspaceMemory({
         store, scope: options.scope, access, ...options.workspaceMemory,
         ...(options.personalCompletion ? { complete: input => service.completePersonal(input) } : {}),
@@ -152,6 +164,10 @@ export class CompanyServer {
       if (options.memoryAuthority) workflow = new MemoryWorkflow({ store, scope: options.scope, access, artifacts, authority: options.memoryAuthority })
       const bot = { cli: options.cli, appId: config.installation.appId, botId: config.installation.botId, name: config.installation.name, brand: 'feishu' as const }
       const wire = options.wire ?? new CliFeishuWire(bot)
+      const teamProjects = !consoleMode && !options.direct && options.teamProjects?.spaceId === options.scope.spaceId
+        && new URL(options.origin).protocol === 'https:'
+        ? new TeamProjects({ store, scope: options.scope, access, wire, bot, profile: options.teamProjects })
+        : undefined
       const groupHistory = config.group ? new GroupHistory({ store, scope: options.scope, access, wire }) : undefined
       if (!options.embedded) await wire.verify?.(AbortSignal.timeout(60_000))
       if (options.gatewayHost) {
@@ -171,11 +187,17 @@ export class CompanyServer {
         remoteExecution = new CompanyRemoteExecution({ gateway, store, scope: options.scope, access, profile: options.remoteExecution })
       }
       let service: CompanyServer
-      const results = new DurableResults({ store, scope: options.scope, access, artifacts, wire })
+      const membership = teamProjects ?? (!consoleMode && !options.direct && config.group && options.workerDirectory
+        ? new GroupAgentAccess({ store, scope: options.scope, access, wire }) : undefined)
+      const codexWorker = membership ? new CodexWorkers({ store, scope: options.scope, access, membership, directory: options.workerDirectory,
+        artifacts, runtime: () => runtime!, meetings: () => meetings }) : undefined
+      if (teamProjects) teamProjects.codexWorker = codexWorker
+      const results = new DurableResults({ store, scope: options.scope, access, artifacts, wire, codexWorker })
       let product: StateProduct
       const assistant = new DurableAssistant({ store, scope: options.scope, access, artifacts, wire, botName: bot.name, product: () => product })
       const deadlines = config.group ? new DeadlineRequests({ store, scope: options.scope, access, wire, runtime: () => runtime! }) : undefined
-      const prepareTicket = remoteExecution ? (ticket: import('../core/index.ts').Ticket, outcome: Extract<import('../core/index.ts').AssessmentOutcome, { kind: 'accept' }>) => outcome.rules?.includes(GROUP_BRIEF_RULE.id) || ticket.mandate.basis.scope?.groupAutomaticRecording === true ? ticket : ({
+      const prepareTicket: EngineOptions['prepareTicket'] = remoteExecution ? (ticket, outcome, trigger) => outcome.rules?.includes(GROUP_BRIEF_RULE.id)
+        || ticket.mandate.basis.scope?.groupAutomaticRecording === true || !requestsRunner(ticket, trigger) ? ticket : ({
         ...ticket,
         execution: {
           name: outcome.name ?? `remote-${ticket.id.slice(0, 12)}`,
@@ -184,16 +206,47 @@ export class CompanyServer {
           target: { kind: 'runner' as const, environmentId: options.remoteExecution!.environmentId, workspaceId: options.remoteExecution!.workspaceId },
         },
       }) : undefined
-      runtime = new AsyncTaskRuntime({ contextResearch, store, scope: options.scope, actorId: config.installation.operator,
-        authorize: async (tx, command) => ({ ...await access.authorize(tx, command), ...(prepareTicket ? { prepareTicket } : {}) }),
-        requireWorkerBindings: true, reported: results.reported, deciding: async (...args) => {
-          await meetings.deciding(...args)
-          return deadlines?.deciding(...args)
+      runtime = new AsyncTaskRuntime({ contextResearch, store, scope: options.scope, actorId: config.installation.operator, codexWorker: !!codexWorker,
+        authorize: async (tx, command) => {
+          const authority = await access.authorize(tx, command)
+          const local = command.name === 'decide' ? await codexWorker?.prepareTicket(tx) : undefined
+          if (!local && !prepareTicket) return authority
+          return { ...authority, prepareTicket: (ticket, outcome, trigger) => {
+            const placed = prepareTicket?.(ticket, outcome, trigger) ?? ticket
+            return local?.(placed, outcome, trigger) ?? placed
+          } }
+        },
+        requireWorkerBindings: true, reported: results.reported, deciding: async (tx, triggerId, outcome) => {
+          await meetings.deciding(tx, triggerId, outcome)
+          const scheduled = await deadlines?.deciding(tx, triggerId, outcome)
+          if (scheduled || !config.group || !outcome.evalId || outcome.kind === 'stop') return scheduled
+          const trigger = (await tx.get<Trigger>('trigger', triggerId))?.value
+          if (!trigger || !namedGroupRequest(trigger, bot.name)) return
+          await access.source(tx, trigger.actor.id, trigger)
+          if (outcome.kind === 'accept') {
+            const query = new URLSearchParams({ workspace: options.scope.spaceId, task: key('ticket', outcome.evalId) })
+            if (options.personalInstallation) query.set('installation', 'mine')
+            const entry = new URL(taskEntryPath(query.toString()), options.origin)
+            return { ...outcome, acknowledgement: `${acceptedRequest.text} [打开任务](${entry.href})` }
+          }
+          const feedback = outcome.kind === 'unavailable' ? unavailableRequest : incompleteRequest
+          const id = groupRequestFeedbackKey(triggerId)
+          if (!await tx.get('source-state', id)) await tx.put('source-state', id, feedback, 0)
+          await assistant.queue(tx, trigger, feedback.text, id)
         }, decided: async (...args) => { await meetings.decided(...args); await deadlines?.decided(...args) }, concurrency: config.settings.executor.maxWorkers,
-        assess: (...args) => backend!.assess(...args), work: (...args) => backend!.work(...args), stop: (...args) => backend!.stop(...args), delivery: feishuDelivery(access, wire),
-        lanes: [{ kinds: ['product.result'], concurrency: 1, pool: { name: 'result-delivery', limit: 1 }, handle: context => results.deliver(context) },
+        assess: (...args) => backend!.assess(...args),
+        work: (request, job) => request.ticket.execution?.target?.kind === 'codex-worker'
+          ? codexWorker?.work(request, job) ?? Promise.resolve({ state: 'hold', reason: '个人 Agent 未启用。' }) : backend!.work(request, job),
+        stop: (request, job) => request.ticket.execution?.target?.kind === 'codex-worker'
+          ? codexWorker?.stop(request, job) ?? Promise.resolve({ state: 'hold', reason: '个人 Agent 未启用。' }) : backend!.stop(request, job),
+        delivery: feishuDelivery(access, wire),
+        lanes: [{ kinds: ['product.result'], concurrency: 1, retryOnShutdown: true, pool: { name: 'result-delivery', limit: 1 }, handle: context => results.deliver(context) },
           ...(workflow ? [{ kinds: [memoryObserveKind], concurrency: 1, pool: { name: memoryObserveKind, limit: 1 }, handle: (context: import('./consumer.ts').JobContext) => workflow!.capture(context) }] : []),
           ...(workspaceMemory ? [{ kinds: [workspaceDream], concurrency: 1, pool: { name: workspaceDream, limit: 1 }, handle: (context: import('./consumer.ts').JobContext) => workspaceMemory.dream(context) }] : []),
+          ...(teamProjects ? [
+            { kinds: [teamProjectFeishuJob], concurrency: 1, pool: { name: teamProjectFeishuJob, limit: 1 }, handle: (context: import('./consumer.ts').JobContext) => teamProjects.runFeishu(context) },
+            { kinds: [teamProjectDeliveryJob], concurrency: 1, retryOnShutdown: true, pool: { name: teamProjectDeliveryJob, limit: 1 }, handle: (context: import('./consumer.ts').JobContext) => teamProjects.runGroupDelivery(context) },
+          ] : []),
           ...(groupHistory ? [{ kinds: [groupHistoryKind], concurrency: 1, pool: { name: groupHistoryKind, limit: 1 }, handle: (context: import('./consumer.ts').JobContext) => groupHistory.run(context) }] : []),
           ...(deadlines ? [{ kinds: deadlineJobs, concurrency: 1, pool: { name: 'deadlines', limit: 1 }, handle: (context: import('./consumer.ts').JobContext) => deadlines.handle(context) }] : []),
           { kinds: ['product.assistant'], concurrency: 1, pool: { name: 'assistant-delivery', limit: 1 }, handle: context => assistant.deliver(context) },
@@ -202,19 +255,27 @@ export class CompanyServer {
       access.taskGuard = (tx, actor, ticket) => meetings.authorize(tx, actor, ticket)
       backend = await options.backend({ contextResearch, store, scope: options.scope, access, app: runtime.app, artifacts, scratch: options.scratch, meetings, memoryWorkflow: workflow, workspaceMemory,
         ...(remoteExecution ? { execution: remoteExecution.router, remoteExecution: options.remoteExecution } : {}) })
-      product = new StateProduct({ workerTeam: backend.supportsWorkerTeam, workspaceMemory, groupHistory, deadlines, store, scope: options.scope, access, artifacts, results, runtime, meetings, wire, health: () => [{ id: 'feishu', state: service.sourceState }], recover: id => backend!.recover?.(id) ?? Promise.resolve() })
-      const login = options.login ?? (consoleMode ? new OperatorLogin(store, options.scope, access, options.origin) : new FeishuLogin({ appId: config.installation.appId,
-        appSecret: options.appSecret ?? (async () => { throw new AccessDenied('Feishu login secret reference not configured') }), redirectUri: `${options.origin}/auth/callback` }))
+      const feishuLogin = () => new FeishuLogin({ appId: config.installation.appId,
+        appSecret: options.appSecret ?? (async () => { throw new AccessDenied('Feishu login secret reference not configured') }), redirectUri: `${options.origin}/auth/callback` })
+      const login = options.login ?? (consoleMode ? new OperatorLogin(store, options.scope, access, options.origin) : feishuLogin())
+      const sharedContext = !consoleMode && !options.direct && options.sharedContext?.spaceId === options.scope.spaceId
+        ? new SharedContext({ store, scope: options.scope, access, wire, origin: options.origin, pilot: options.sharedContext,
+          consent: login instanceof FeishuLogin ? login : feishuLogin() }) : undefined
+      await sharedContext?.activate()
+      await teamProjects?.activate()
+      product = new StateProduct({ workerTeam: backend.supportsWorkerTeam, codexWorker, workspaceMemory, groupHistory, deadlines, sharedContext, store, scope: options.scope, access, artifacts, results, runtime, meetings, wire, health: () => [{ id: 'feishu', state: service.sourceState }], recover: id => backend!.recover?.(id) ?? Promise.resolve() })
       const sessions = new ProductSessions(store, options.scope, access, login, undefined, options.loginMode === 'feishu' || options.loginMode === 'feishu-workbench')
       const source = new DurableFeishuSource({ contextResearch, store, scope: options.scope, access, runtime, bot, wire, ...(options.embedded ? { leaseId: `subscription/${options.installationId}` } : {}),
-        recording: (trigger, lease) => meetings.receive(trigger, lease), command: async (trigger, lease) => await deadlines?.reply(trigger, lease) || await meetings.receive(trigger, lease) || await assistant.receive(trigger, lease), health: (state, detail) => {
+        teamProjects,
+        denyRequest: (tx, trigger) => assistant.queueGroupDenial(tx, trigger), recording: (trigger, lease) => meetings.receive(trigger, lease), command: async (trigger, lease) => await deadlines?.reply(trigger, lease) || await meetings.receive(trigger, lease) || await assistant.receive(trigger, lease), health: (state, detail) => {
         service.sourceState = state; service.sourceDetail = detail
         if (state === 'error') console.error(`Loom Feishu source error (${options.scope.spaceId}): ${detail}`)
       } })
       const workbench = new WorkbenchBotService({ store, scope: options.scope, access, installationId: options.installationId,
         secretRoot: options.botSecretRoot ?? join(options.blobRoot, '..', 'bot-secrets') })
-      service = new CompanyServer(options, store, access, artifacts, results, runtime, product, sessions, source, backend, gateway, workbench, tlsGateway, options.gatewayHost)
+      service = new CompanyServer(options, store, access, artifacts, results, runtime, product, sessions, source, backend, gateway, workbench, tlsGateway, options.gatewayHost, teamProjects)
       service.memoryWorkflow = workflow
+      if (codexWorker) service.unregisterWorker = options.workerDirectory?.register(options.scope, codexWorker, !!teamProjects)
       return service
     } catch (error) { await tlsGateway?.stop().catch(() => {}); await runtime?.stop(); await backend?.close(); if (!options.store) await store.close(); throw error }
   }
@@ -232,7 +293,8 @@ export class CompanyServer {
       return { host: '127.0.0.1', port: 0 }
     }
     const handler = productHttp({ product: this.product, sessions: this.sessions, origin: this.options.origin, assets: this.options.assets, development: this.options.development,
-      operatorLogin: this.options.loginMode === 'ssh-operator', localOperator: this.options.loginMode === 'local-operator', gateway: this.gateway ? this.gatewayHttp() : undefined, workbench: this.workbench })
+      operatorLogin: this.options.loginMode === 'ssh-operator', localOperator: this.options.loginMode === 'local-operator', gateway: this.gateway ? this.gatewayHttp() : undefined, workbench: this.workbench,
+      teamProjects: () => this.teamProjects, workerDirectory: this.options.workerDirectory })
     this.http = createServer((req, res) => {
       if (req.url === '/readyz') {
         void this.store.transaction(this.options.scope, tx => this.access.configuration(tx)).then(() => {
@@ -252,6 +314,8 @@ export class CompanyServer {
   stop(): Promise<void> {
     return this.stopped ??= (async () => {
       this.lifetime.abort()
+      this.unregisterWorker?.()
+      this.product.options.sharedContext?.close()
       await Promise.allSettled([this.sourceRun, this.tlsGateway?.stop(), this.runtime.stop(), this.backend.close(), new Promise<void>(resolve => this.http ? this.http.close(() => resolve()) : resolve())])
       if (!this.options.store) await this.store.close()
     })()

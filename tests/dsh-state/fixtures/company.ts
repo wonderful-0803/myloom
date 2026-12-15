@@ -9,11 +9,11 @@ import type { StateScope, StateStore } from '../../../src/state/ports.ts'
 import { SqlSessionPersistence } from '../../../src/dsh-state/provider.ts'
 
 export async function companyNativeFixture(store: StateStore, scope: StateScope,
-  work: (agent: any, invoke: (name: string, args: unknown) => Promise<any>, signal: AbortSignal) => Promise<void>) {
+  work: (agent: any, invoke: (name: string, args: unknown) => Promise<any>, signal: AbortSignal) => Promise<void>, ttlMs = 1500) {
   const root = new Context(); await root.plugin(SessionStore); await root.plugin(SystemPrompt)
   let ctx!: Context
   await root.inject(['sessions', 'systemPrompt'], child => { ctx = child })
-  const provider = new SqlSessionPersistence(ctx, { store, scope, ttlMs: 1500 })
+  const provider = new SqlSessionPersistence(ctx, { store, scope, ttlMs })
   const agents = new Map<string, any>(), handles = new Set<AgentHandle>(), failures: unknown[] = [], order: string[] = []
   ctx.reflect.provide('llm', { resolveCallConfig: async (input: unknown) => input })
   ctx.reflect.provide('agentDefaultModel', { currentSelection: () => ({ provider: 'fixture', model: 'fixture' }) })

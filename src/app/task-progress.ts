@@ -102,6 +102,7 @@ export function projectTaskProgress(ticket: Ticket, raw: readonly ProgressEvent[
     if(pending.length){phase='tool';phaseLabel=pending.at(-1)!.row.title;currentSince=pending.at(-1)!.row.at}
     else if(lastStep>lastModel&&lastTurnStart>lastTurnEnd){phase='model';phaseLabel='模型正在生成下一步';currentSince=new Date(lastStep).toISOString()}
     else if(ticket.assignments.at(-1)?.state==='pending'){phase='queued';phaseLabel='等待执行名额'}
+    else if(report?.state==='waiting')phaseLabel='等待继续或补充资料'
     if(retry&&retry.time>lastTurnEnd){phase='retry';phaseLabel=retry.label;currentSince=retry.at}
     if(report?.state==='blocked'||report?.state==='failed'){phase='blocked';phaseLabel=ticket.attention?.question?.slice(0,200)||'任务有阻碍，等待处理'}
     if(ticket.ended){phase='completed';phaseLabel=ticket.ended.outcome==='completed'?'任务已完成':'本轮已结束'}

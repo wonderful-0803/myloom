@@ -18,6 +18,7 @@ import { bundledSkills } from './skill-files.ts'
 import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import { specialistFor, mountSpecialist } from '../worker-team.ts'
+import { workSummaryMode } from '../work-summary.ts'
 import { KV } from '../kv.ts'
 import { groupWorkspace, groupMaster, inGroup } from '../group-mode.ts'
 import type { TaskControls } from './task-control.ts'
@@ -308,8 +309,10 @@ export class Sessions {
     if (ticket && liveTicket(ticket)) {
       const key = KV.workerTeam.binding(ticket.id), saved = host.store.get(key)
       const origin = host.store.triggers.get(ticket.origin.triggerId)
-      const role = specialistFor(ticket, typeof origin?.meta.recordingId === 'string', saved, origin?.text)
+      const recording = typeof origin?.meta.recordingId === 'string'
+      const role = specialistFor(ticket, recording, saved, origin?.text)
       mountSpecialist(role, {
+        workSummary: recording ? undefined : workSummaryMode(ticket, role.role, origin?.text ?? ''),
         section: text => { specialistInstructions = '\n' + text },
         // The personal recording adapter already mounts the ticket-bound ASR tool above.
         // The private Codex daily session keeps its explicitly limited three-tool contract.

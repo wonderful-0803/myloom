@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { AppGroupAdmins, AccessDenied, FeishuLogin, GroupSummaries } from '../lib/state.js'
+import { AppGroupAdmins, AccessDenied, CliFeishuBase, CodexWorkerDirectory, FeishuLogin, GroupSummaries } from '../lib/state.js'
 /** Explicit multi-group company launcher. One bot connection, one native root per persisted workspace. */
 import { employeeRuntime } from './company-employee-runtime.mjs'
 import { parseArgs } from 'node:util'
@@ -61,6 +61,7 @@ try {
     const broker = new GroupEventBroker(wire, { store, scope, access, appId: config.installation.appId, botId: config.installation.botId }), capacity = new CompanyCapacity(2, 1)
     const runningScopes = new Set(), workspaces = new Map(), privateRoots = new Map()
     const pilot = primaryConfig.origin.startsWith('https://') && ['feishu','feishu-workbench'].includes(primaryConfig.loginMode ?? 'feishu-workbench')
+    const workerDirectory = pilot ? new CodexWorkerDirectory(store, scope) : undefined
     let workspacesRestored = !pilot, primary
     const foreground = async () => {
       if (!workspacesRestored) return true
@@ -123,7 +124,9 @@ try {
       try {
         root = await boot('loom-company-group', selected, [], host => {
           provideCmdline(host, { args: ['--no-open'], exit: () => { throw Error('Unexpected CLI exit') } })
-          host.provide('loomCompanyHost', { wire: view, capacity, foreground, memoryAuthority: authority, direct,
+          host.provide('loomCompanyHost', { wire: view, capacity, foreground, memoryAuthority: authority, direct, workerDirectory,
+            ...(!employee && !direct && primaryConfig.sharedContext?.spaceId === record.spaceId ? { sharedContext: primaryConfig.sharedContext } : {}),
+            ...(!employee && !direct && primaryConfig.teamProjects?.spaceId === record.spaceId ? { teamProjects: primaryConfig.teamProjects } : {}),
             ...(direct ? {} : employee ? { appSecret: employee.appSecret, contextSince: employee.since } : record.operator ? { contextSince: record.since } : gatewayHost ? { gatewayHost } : {}) })
         }, new URL('../package.json', import.meta.url).href)
         const server = root.get('loomCompany'); if (!server) throw Error('Company group entry did not activate')
@@ -185,12 +188,16 @@ try {
         if (!employees || (await employees.service.status(identity)).phase === 'bot') throw new AccessDenied('没有可用的独立机器人。')
         return employees.service.directory(identity)
       }
+      const login = new FeishuLogin({ appId: config.installation.appId, redirectUri: primaryConfig.origin + '/auth/callback', appSecret: async () => {
+        const secret = process.env[primaryConfig.appSecretEnv]
+        if (!secret) throw new AccessDenied('Feishu login secret reference not configured')
+        return secret
+      } })
+      const baseKey = process.env.LOOM_SUMMARY_BASE_KEY
+      const base = baseKey ? { key: baseKey, login, origin: primaryConfig.origin, template: process.env.LOOM_SUMMARY_BASE_TEMPLATE,
+        cli: new CliFeishuBase(process.env.LOOM_SUMMARY_BASE_CLI ?? primaryConfig.cli, config.installation.appId) } : undefined
       summaries = new GroupSummaries({ store, scope: { ...scope, spaceId: 'loom-personal-summaries' }, ready: () => workspacesRestored,
-        documents: new FeishuLogin({ appId: config.installation.appId, redirectUri: primaryConfig.origin + '/auth/callback', appSecret: async () => {
-          const secret = process.env[primaryConfig.appSecretEnv]
-          if (!secret) throw new AccessDenied('Feishu login secret reference not configured')
-          return secret
-        } }),
+        documents: login, base,
         turn: input => primary.groupSummary(input), directory: {
           choices: async identity => (await Promise.all(['shared','mine'].map(async installation => {
             try {
@@ -208,7 +215,7 @@ try {
     }
     const handler = productHttp({ product: primary.product, sessions: primary.sessions.withMembership(actor => groups.authorize(actor), { allowIdentity: true }), origin: primaryConfig.origin,
       assets: join(app, 'loom/dist/client'), operatorLogin: primaryConfig.loginMode === 'ssh-operator', localOperator: primaryConfig.loginMode === 'local-operator', workspaces: groups, admission, employees: employees?.service, memory, summaries,
-      privateProduct, gateway: primary.gatewayHttpControl(), workbench: primary.workbenchHttpControl() })
+      privateProduct, gateway: primary.gatewayHttpControl(), workbench: primary.workbenchHttpControl(), teamProjects: () => groups.teamProjects(), workerDirectory })
     http = createServer((req, res) => {
       if (req.url === '/readyz') {
         if (req.headers.host !== new URL(primaryConfig.origin).host) { res.writeHead(403); res.end(); return }

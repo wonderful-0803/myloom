@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
 import { CliFeishuWire } from '../../src/state/index.ts'
+import { findGroupAgentMember } from '../../src/state/group-agent-access.ts'
 const folders: string[] = []
 afterEach(async () => { for (const path of folders.splice(0)) await rm(path, { recursive: true, force: true }) })
 async function cli(body: string) {
@@ -10,6 +11,14 @@ async function cli(body: string) {
   const path = join(folder, 'bot-cli'); await writeFile(path, '#!' + process.execPath + '\n' + body); await chmod(path, 0o700)
   return new CliFeishuWire({ cli: path, appId: 'cli_test', botId: 'ou_bot', name: 'Fixture', brand: 'feishu' })
 }
+it.each([
+  ['CLI warning\n{"ok":false,"identity":"bot","error":{"type":"api","code":232011,"message":"Internal detail"}}',
+    '请群管理员在「群设置 → 群机器人」添加该机器人'],
+  ['Transport failed and printed 232011', '暂时无法核验飞书群成员'],
+])('uses a valid Feishu error receipt to explain how to restore group access', async (stderr, message) => {
+  const wire = await cli(`console.error(${JSON.stringify(stderr)}); process.exitCode = 1`)
+  await expect(findGroupAgentMember(wire, 'oc_test', 'ou_owner')).rejects.toThrow(message)
+})
 it('waits for the documented ready marker and preserves split UTF-8 before yielding NDJSON', async () => {
   const wire = await cli(`const data = Buffer.from(JSON.stringify({text:'中文录音'})+'\\n'); const split=data.indexOf(Buffer.from('中'))+1;
 process.stdout.write(data.subarray(0,split));setTimeout(()=>{process.stderr.write('[event] ready event_key=im.message.receive_v1\\n');process.stdout.write(data.subarray(split));},20);`)

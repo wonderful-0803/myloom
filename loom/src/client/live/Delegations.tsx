@@ -75,10 +75,10 @@ export function DelegationKindPicker({ kinds, selected, choose, summaryOnly = fa
       onClick={() => choose(kind)}>{delegationKindName[kind]}</button>)}</div>;
 }
 
-function DelegationForm({ item, initialSummary, onClose }: { item?: LoomDelegation; initialSummary?: boolean; onClose: () => void }) {
+function DelegationForm({ item, onClose }: { item?: LoomDelegation; onClose: () => void }) {
   const { data, locked, refresh, notify, go } = useWorkspace();
   const mayEditGroup = data.workspace?.canManage !== false;
-  const [summary, setSummary] = useState<SummaryDraft | null>(() => !item && (initialSummary || !mayEditGroup) && summaryEnabled() ? defaultSummary() : null);
+  const [summary, setSummary] = useState<SummaryDraft | null>(() => !item && !mayEditGroup && summaryEnabled() ? defaultSummary() : null);
   const summaries = useSummaries(!!summary);
   const chats = data.connection.chats.filter(chat => chat.listen === 'all');
   const [form, setForm] = useState<Form>(() => ({
@@ -150,9 +150,9 @@ function DelegationForm({ item, initialSummary, onClose }: { item?: LoomDelegati
   </Sheet>;
 }
 
-export function Delegations({ create = false }: { create?: boolean | 'summary' } = {}) {
+export function Delegations({ create = false }: { create?: boolean } = {}) {
   const { data, locked, run, go, refresh, notify } = useWorkspace();
-  const [editing, setEditing] = useState<LoomDelegation | 'new' | 'summary' | null>(create === 'summary' ? 'summary' : create ? 'new' : null);
+  const [editing, setEditing] = useState<LoomDelegation | 'new' | null>(create ? 'new' : null);
   const [deleting, setDeleting] = useState<{ item: LoomDelegation; source: string; revision: number }>();
   const toggle = (item: LoomDelegation) => run(async () => (await api<{ message: string }>('/delegations/' + enc(item.id), 'PATCH', { enabled: !item.enabled, revision: data.policyRevision })).message);
   const runNow = (item: LoomDelegation) => run(async () => (await api<{ message: string }>(`/delegations/${enc(item.id)}/run`, 'POST', { revision: data.policyRevision })).message);
@@ -171,7 +171,8 @@ export function Delegations({ create = false }: { create?: boolean | 'summary' }
           const source = item.codex ? 'Codex 日报 · 每天 ' + item.codex.time
             : item.scopes.map(scope => names.get(scope.chatId) ?? scope.name).join('、');
           return <DelegationRow key={item.id} title={item.title} source={source} enabled={item.enabled} unavailable={!item.available} disabled={!mayEdit}
-            toggle={() => void toggle(item)} edit={() => setEditing(item)}>
+            toggle={() => void toggle(item)} edit={() => setEditing(item)}
+            remove={data.workspace?.canManage !== false ? () => setDeleting({ item, source, revision: data.policyRevision }) : undefined}>
             {item.description && <p>{item.description}</p>}
             <div className="lv-tags">
               <Pill>{item.mode === 'observe' ? '匹配后仅观察' : item.meeting ? '录音先询问 · 确认后执行' : '匹配后自动执行'}</Pill>
@@ -182,15 +183,13 @@ export function Delegations({ create = false }: { create?: boolean | 'summary' }
               <button type="button" className="lv-link" onClick={() => go('tasks', { delegation: item.id })}>任务 {item.taskIds.length}</button>
               <button type="button" className="lv-link" onClick={() => go('library', { delegation: item.id })}>交付物</button>
               {item.codex && <button type="button" className="lv-link" disabled={!mayEdit || !item.enabled || !item.available} onClick={() => void runNow(item)}>立即运行</button>}
-              {data.workspace?.canManage !== false && <button type="button" className="lv-link is-danger" disabled={locked} aria-label={'删除' + item.title}
-                onClick={() => setDeleting({ item, source, revision: data.policyRevision })}>删除委托</button>}
             </footer>
           </DelegationRow>;
         })}</div> : <p className="lv-fine">当前工作空间暂无持续委托。</p>}
       </section>
       <SummaryDelegations disabled={locked} openBoard={id => go('board', { delegation: id })} />
     </Panel>
-    {editing && <DelegationForm item={typeof editing === 'string' ? undefined : editing} initialSummary={editing === 'summary'} onClose={() => setEditing(null)} />}
+    {editing && <DelegationForm item={editing === 'new' ? undefined : editing} onClose={() => setEditing(null)} />}
     {deleting && <RemoveDelegationDialog title="删除委托" name={deleting.item.title} context={deleting.source} disabled={!mayEdit}
       consequence="删除后，这条委托停止触发新任务。依赖它继续执行的任务会暂停，已有任务和交付物记录会保留。"
       close={() => setDeleting(undefined)} remove={async () => {

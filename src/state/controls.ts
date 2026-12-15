@@ -30,9 +30,11 @@ export async function control(tx: StateTransaction, ticketId: string): Promise<S
   if (!row) throw new StateConflict('Task control is missing; dispatch refused')
   return row
 }
+/** The workspace-wide dispatch fence closed before the task operation started. */
+export class WorkspacePaused extends StateConflict {}
 export async function requireAgent(tx: StateTransaction, ticketId: string, revision: number): Promise<StateRecord<DurableControl>> {
   const settings = await tx.get<{ settings?: { paused?: boolean } }>('settings', 'current')
-  if (settings?.value.settings?.paused) throw new StateConflict('Runtime is paused')
+  if (settings?.value.settings?.paused) throw new WorkspacePaused('Runtime is paused')
   const row = await control(tx, ticketId)
   if (row.value.mode !== 'agent' || row.value.revision !== revision) throw new StateConflict('Task is held or control revision changed')
   return row

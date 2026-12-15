@@ -2,9 +2,9 @@ import React, { useState } from 'react';
 import { message } from './api';
 import { Alert, Pill, Sheet, Switch } from './ui';
 
-export function DelegationRow({ title, source, enabled, unavailable, disabled, toggle, edit, children }: {
+export function DelegationRow({ title, source, enabled, unavailable, disabled, toggle, edit, remove, children }: {
   title: string; source?: string; enabled: boolean; unavailable?: boolean; disabled: boolean;
-  toggle(): void; edit(): void; children: React.ReactNode;
+  toggle(): void; edit(): void; remove?(): void; children: React.ReactNode;
 }) {
   return <article className="lv-delegation-row">
     <details className="lv-delegation-entry">
@@ -17,6 +17,7 @@ export function DelegationRow({ title, source, enabled, unavailable, disabled, t
     <div className="lv-delegation-controls">
       <Pill tone={unavailable ? 'wait' : enabled ? 'done' : 'off'}>{unavailable ? '来源不可用' : enabled ? '已启用' : '已暂停'}</Pill>
       <button type="button" className="lv-link" aria-label={'编辑' + title} disabled={disabled} onClick={edit}>编辑</button>
+      {remove && <button type="button" className="lv-link is-danger" aria-label={'删除' + title} disabled={disabled} onClick={remove}>删除</button>}
       <Switch on={enabled} label={(enabled ? '暂停' : '启用') + title} disabled={disabled || (!enabled && unavailable)} onChange={toggle} />
     </div>
   </article>;

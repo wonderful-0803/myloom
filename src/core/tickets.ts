@@ -3,7 +3,7 @@ import { key } from './ids.ts'
 import { UserError } from './errors.ts'
 import { latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, threadKey, waitsForPerson } from './model.ts'
 import type { Assignment, ChannelRef, Evaluation, Follow, Mandate, PolicyEffect, ThreadRef, Ticket, TicketEndBy, TicketInput, TicketOutcome,
-  Trigger, TriggerDisposition } from './model.ts'
+  TaskMaterialInput, Trigger, TriggerDisposition } from './model.ts'
 import type { AssessmentOutcome } from './ports.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
@@ -46,12 +46,21 @@ export class Tickets extends EnginePart {
       const channel = this.repo.triggers.get(triggerId)?.channel
       if (channel && !ticket.channels.some(item => sameChannel(item, channel))) ticket.channels.push(channel)
     }
-    ticket = this.options.prepareTicket?.(ticket, outcome) ?? ticket
+    ticket = this.options.prepareTicket?.(ticket, outcome, primary) ?? ticket
     const assignment = this.newAssignment(ticket)
+    const question = primary?.channel && outcome.initialQuestion
+    if (question) {
+      ticket.pendingClarification = { acknowledgement: outcome.acknowledgement }
+      ticket.attention = { id: key('attention', id, question.prompt, at), question: question.prompt, triggerId: primary.id, requesterOnly: true }
+      assignment.report = { state: 'waiting', summary: question.text, at, nextStep: { kind: 'answer', prompt: question.prompt } }
+    }
     this.repo.tickets.save(ticket)
     for (const triggerId of triggerIds) for (const ref of this.repo.triggers.get(triggerId)?.threads ?? []) this.subscribe(id, ref)
-    if (outcome.acknowledgement && primary) this.replies.acknowledgeAccepted(id, primary, outcome.acknowledgement)
-    this.options.executor.start(this.require(id), assignment)
+    if (question) this.replies.reply({ purpose: 'attention', ticketId: id, question: question.prompt, text: question.text, plainText: true })
+    else {
+      if (outcome.acknowledgement && primary) this.replies.acknowledgeAccepted(id, primary, outcome.acknowledgement)
+      this.options.executor.start(this.require(id), assignment)
+    }
     this.emit('ticket.created', { ticketId: id, decisionId, strength: mandate.strength })
   }
   /**
@@ -161,6 +170,23 @@ export class Tickets extends EnginePart {
     this.end(ticketId, 'human', 'stopped', this.now(), reason)
     return this.require(ticketId)
   }
+  supplement(ticketId: string, input: TaskMaterialInput): void {
+    const ticket = this.require(ticketId)
+    if (!liveTicket(ticket)) throw new UserError('ticketEnded')
+    ticket.inputs.push(input)
+    ticket.undelivered.push(input.id)
+    ticket.updatedAt = this.now()
+    this.repo.tickets.save(ticket)
+  }
+  continueWithMaterials(ticketId: string, useServer: boolean): void {
+    const ticket = this.require(ticketId), assignment = latestAssignment(ticket)
+    if (!liveTicket(ticket) || !assignment) throw new UserError('notRetryable')
+    if (useServer && ticket.execution) ticket.execution = { ...ticket.execution, target: { kind: 'local' } }
+    this.finishClarification(ticket)
+    delete ticket.attention
+    this.restart(ticket, assignment, 'controlReturned',
+      'Continue this same task with the latest operator requirements, supplied source material, current authorized tools and saved human revisions. Verify sources and avoid repeating completed external actions. Submit the final result if possible. If essential information is missing, tell the user exactly what they can supply.')
+  }
   /**
    * Ends the stalled assignment of a retryable open ticket (`failed`, `blocked`, or failed input delivery) and starts a new one.
    * @throws UserError when the ticket is unknown or not retryable.
@@ -247,12 +273,32 @@ export class Tickets extends EnginePart {
     ticket.inputs.push(input); ticket.updatedAt = this.now()
     // Hold back automated inputs while the worker is waiting on a person.
     const held = liveTicket(ticket) && automatic(input) && waitsForPerson(ticket)
+    if (ticket.attention?.requesterOnly && liveTicket(ticket) && input.kind === 'trigger' && input.human && !input.context) this.finishClarification(ticket)
     if (!held) ticket.undelivered.push(input.id)
     this.repo.tickets.save(ticket)
-    if (!liveTicket(ticket) || held) return
+    if (!liveTicket(ticket) || held || ticket.pendingClarification) return
     const running = runningAssignment(ticket), latest = latestAssignment(ticket)
     if (running) this.options.executor.deliver(ticket, running)
     else if (latest?.state === 'pending' && !waitsForPerson(ticket)) this.options.executor.start(ticket, latest)
+  }
+  private finishClarification(ticket: Ticket): void {
+    const question = ticket.attention
+    if (!question?.requesterOnly) return
+    const pending = ticket.pendingClarification
+    delete ticket.pendingClarification
+    this.replies.withdrawAttention(question.id)
+    delete ticket.attention
+    const assignment = latestAssignment(ticket)
+    if (!pending) {
+      if (assignment?.report) delete assignment.report.nextStep
+      return
+    }
+    const input: TicketInput = { kind: 'note', id: key('input', ticket.id, question.id),
+      text: `The requester was asked this clarification in the original conversation: ${question.question}`, at: this.now() }
+    ticket.inputs.push(input); ticket.undelivered.push(input.id)
+    if (assignment?.state === 'pending') delete assignment.report
+    const origin = this.source(ticket)
+    if (origin && pending.acknowledgement) this.replies.acknowledgeAccepted(ticket.id, origin, pending.acknowledgement)
   }
   /**
    * Resume an ended ticket under its unchanged Mandate when a person's message on one of its Threads waits for it: no Eval
@@ -364,7 +410,8 @@ export class Tickets extends EnginePart {
       && (!readBefore(input, until) || ticket.undelivered.includes(input.id)) ? [input.id] : []))
     // An end dated earlier, such as a PR's merge, does not move the ticket's last change back.
     ticket.ended = { at, by, outcome, ...why }; ticket.undelivered = []; ticket.updatedAt = this.now()
-    delete ticket.attention; delete ticket.delivery
+    if (ticket.attention?.requesterOnly) this.replies.withdrawAttention(ticket.attention.id)
+    delete ticket.attention; delete ticket.delivery; delete ticket.pendingClarification
     // The Assignments the end stops end with it; the ticket's end says why.
     for (const assignment of stopping) { assignment.state = 'ended'; assignment.endedAt = at }
     this.repo.tickets.save(ticket)

@@ -1,31 +1,42 @@
-import React, { useEffect, useState } from 'react';
-import type { LoomSnapshot, LoomTask } from '../../../../src/app/loom-types';
+import React, { useEffect, useId, useRef, useState } from 'react';
+import type { LoomCatalogSource, LoomSnapshot, LoomTask, LoomTaskRow } from '../../../../src/app/loom-types';
+import { Icon } from '../components/Icon';
 import { api, decisionName, draftName, enc, modeName, needsYou, taskState, when } from './api';
-import { WorkspaceContext, useWorkspace, type PageSpace, type LibraryView, type TaskView } from './context';
-import { AssignedWorker, WorkerTeam } from './WorkerTeam';
-import { Delivery } from './Delivery';
-import { Empty, Facts, Panel, Pill } from './ui';
+import { RecordWorkspaceContext, useWorkspace, type PageSpace, type LibraryView, type TaskView } from './context';
+import { readPage } from './catalog';
+import { AssignedWorker } from './WorkerTeam';
+import { Delivery, deliveryStatus } from './Delivery';
+import { Alert, Empty, Facts, Panel, Pill, Sheet } from './ui';
 import { WorkspaceMode } from './WorkspaceMode';
 import { AutomationSettings } from './AutomationSettings';
+import { PersonalAgentSettings, isPersonalAgentSettingsHash, personalAgentSettingsHash, personalAgentSettingsTitle } from './PersonalAgentSettings';
+import type { ApiScope } from './api';
 import { GuideLauncher } from './UsageGuide';
+import { ReleaseAbout } from './Releases';
 import { employeeEnabled } from './EmployeeSetup';
 import { memoryEnabled, PersonalMemoryPanel } from './Memory';
-import { WorkspaceMemoryPanel } from './WorkspaceMemory';
+import { WorkspaceMemories, WorkspaceMemoryPanel } from './WorkspaceMemory';
 import { GroupHistoryButton, GroupHistoryMessages } from './GroupHistory';
 import { WorkbenchSetup, type WorkbenchStatus } from './WorkbenchSetup';
+import { summaryEnabled } from './SummaryRuns';
 import './workspace.css';
+import './library.css';
+import { frequencyNames } from '../../../../src/work-frequency';
 
 type Event = LoomSnapshot['events'][number];
 
-function TaskRow({ task, origin, paused = false, compact = false, open }: { task: LoomTask; origin?: string; paused?: boolean; compact?: boolean; open(): void }) {
+function TaskRow({ task, origin, paused = false, compact = false, open }: { task: LoomTaskRow; origin?: string; paused?: boolean; compact?: boolean; open(): void }) {
   const state = taskState(task, paused);
+  const step = task.intervention?.nextStep;
+  const next = task.awaitingDeadline ? '请确认开工时间' : step && 'prompt' in step ? step.prompt : step?.kind === 'continue' ? '还差最终结果' : step?.kind === 'retry' ? '可以用已有资料重试' : undefined;
+  const excerpt = needsYou(task) ? next : task.summary;
   return <button type="button" className={'lv-row lv-task-row is-' + state.tone} onClick={open}>
     <span className="lv-row-main">
       <strong>{task.title}</strong>
       <Origin name={origin} />
       {!compact && task.summaryRun && <Pill>定时委托</Pill>}
       {task.specialist && (!compact || (!task.summary && !task.summaryRun)) && <AssignedWorker worker={task.specialist} />}
-      {compact && task.summaryRun ? <span>{['定时委托', task.summary].filter(Boolean).join(' · ')}</span> : task.summary && <span>{task.summary}</span>}
+      {compact && task.summaryRun ? <span>{['定时委托', excerpt].filter(Boolean).join(' · ')}</span> : excerpt && <span>{excerpt}</span>}
     </span>
     <Pill tone={state.tone}>{state.label}</Pill>
     <time>{when(task.updatedAt)}</time>
@@ -37,6 +48,7 @@ function Origin({ name }: { name?: string }) {
 }
 
 function eventLabel(event: Event, linked: boolean) {
+  if (event.requestFeedback) return ({ accepted: '已接单', clarification: '待补充', permission: '权限不足', incomplete: '待明确需求', unavailable: '暂时无法处理' })[event.requestFeedback.kind];
   if (event.receivedDeadline) return '已收到';
   if (event.importedHistory) return '历史补读 · 仅作上下文';
   if (event.contextOnly) return '群讨论 · 仅作上下文';
@@ -51,9 +63,12 @@ function eventLabel(event: Event, linked: boolean) {
   return event.decision ? decisionName[event.decision] ?? event.decision : '已接收';
 }
 
-function eventHeading(event: Event, data: LoomSnapshot, compact = false) {
+type EventWorkspace = Pick<PageSpace['workspace'], 'openTask'> & { data: Pick<LoomSnapshot, 'workspace' | 'paused'> & {
+  tasks: LoomTaskRow[]; connection?: LoomSnapshot['connection'];
+} };
+function eventHeading(event: Event, data: Pick<EventWorkspace['data'], 'workspace' | 'connection'>, compact = false) {
   const group = data.workspace?.group;
-  const groupName = group?.chatId === event.chat ? group.name : data.connection.chats.find(chat => chat.chatId === event.chat)?.name;
+  const groupName = group?.chatId === event.chat ? group.name : data.connection?.chats.find(chat => chat.chatId === event.chat)?.name;
   const chat = event.direct ? '机器人私聊' : groupName || event.chat;
   const name = event.actorName || (group && group.chatId === event.chat && !event.direct ? group.masters.find(person => person.id === event.actor)?.name : undefined) || event.actor;
   const sender = name && (/^ou_|^on_/.test(name) ? '姓名暂不可用' : name.startsWith('cli_') ? '机器人' : name);
@@ -62,17 +77,22 @@ function eventHeading(event: Event, data: LoomSnapshot, compact = false) {
 }
 
 function EventRow({ event, origin, compact = false }: { event: Event; origin?: string; compact?: boolean }) {
-  const { data, openTask } = useWorkspace();
+  return <EventContent event={event} origin={origin} compact={compact} workspace={useWorkspace()} />;
+}
+function EventContent({ event, origin, compact = false, workspace: { data, openTask } }: {
+  event: Event; origin?: string; compact?: boolean; workspace: EventWorkspace;
+}) {
   const linked = (event.taskIds ?? []).flatMap(id => data.tasks.find(task => task.id === id) ?? []);
   const typeLabel = event.inputKind === 'attachment' ? '包含附件' : event.inputKind === 'thread-reply' ? '话题回复' : '';
   return <article className="lv-event">
     <header>
-      <div className="lv-event-byline"><strong>{eventHeading(event, data, compact)}</strong><Pill tone={linked.length || event.decision === 'accept' ? 'run' : event.processing || event.workSignal ? 'wait' : 'off'}>{eventLabel(event, linked.length > 0)}</Pill>
+      <div className="lv-event-byline"><strong>{eventHeading(event, data, compact)}</strong><Pill tone={event.requestFeedback?.kind === 'clarification' ? 'wait' : linked.length || event.decision === 'accept' ? 'run' : event.processing || event.workSignal ? 'wait' : 'off'}>{eventLabel(event, linked.length > 0)}</Pill>
         {!compact && typeLabel && <Pill tone="off">{typeLabel}</Pill>}{!compact && event.batched && <Pill tone="off">同话题合并评估</Pill>}
       </div>
       <time dateTime={event.at}>{when(event.at)}</time>
     </header>
     <Origin name={origin} /><p>{event.text}</p>
+    {event.requestFeedback && event.requestFeedback.kind !== 'accepted' && <p>{event.requestFeedback.text}</p>}
     {(compact ? linked.slice(0, 1) : linked).map(task => <button type="button" key={task.id} className="lv-chip-link" onClick={() => openTask(task.id)}>
       {task.title} · {taskState(task, data.paused).label}<span aria-hidden="true">→</span>
     </button>)}
@@ -81,65 +101,70 @@ function EventRow({ event, origin, compact = false }: { event: Event; origin?: s
 
 function WorkspaceTasks() {
   const { data, go, openDoc, openTask } = useWorkspace();
-  const [selected, setSelected] = useState<'attention' | 'active'>();
-  const [showAll, setShowAll] = useState(false);
+  const [expanded, setExpanded] = useState<'attention' | 'running'>();
   const tasks = [...data.tasks].sort((a, b) => b.updatedAt - a.updatedAt);
   const attention = tasks.filter(needsYou);
   const active = tasks.filter(task => task.status === 'open' && !task.completed && !task.deadlinePending && !needsYou(task));
   const drafts = data.drafts.filter(draft => draft.status === 'ready').sort((a, b) => b.at.localeCompare(a.at));
-  const attentionCount = attention.length + drafts.length;
-  const current = selected ?? (attentionCount ? 'attention' : 'active');
-  const rows = (current === 'attention' ? attention : active).map(task =>
+  const rows = (items: LoomTask[]) => items.map(task =>
     <TaskRow key={'task:' + task.id} task={task} paused={data.paused} compact open={() => openTask(task.id)} />);
-  if (current === 'attention') rows.push(...drafts.map(draft =>
+  const pending = [...rows(attention), ...drafts.map(draft =>
     <button type="button" key={'draft:' + draft.id} className="lv-row lv-task-row is-attn" onClick={() => openDoc(draft.id)}>
       <span className="lv-row-main"><strong>{draft.title}</strong><span>静默草稿</span></span><Pill tone="accent">待查看</Pill><time>{when(draft.at)}</time>
-    </button>));
-  return <Panel title="当前任务" className="lv-workspace-tasks" aside={
-    <button type="button" className="lv-link" onClick={() => go('tasks')}>全部任务 <span aria-hidden="true">→</span></button>}>
-    <div className="lv-workspace-task-filters" role="group" aria-label="当前任务筛选">
-      {([{ id: 'attention', label: '需要处理', count: attentionCount }, { id: 'active', label: '进行中', count: active.length }] as const).map(filter =>
-        <button type="button" key={filter.id} aria-pressed={current === filter.id}
-          onClick={() => { setSelected(filter.id); setShowAll(false); }}>
-          {filter.label}<span className="lv-count">{filter.count}</span>
-        </button>)}
-    </div>
-    {rows.length ? <div className="lv-list">{showAll ? rows : rows.slice(0, 5)}</div>
-      : <Empty title={current === 'attention' ? '暂时没有需要处理的事项' : '现在没有进行中的任务'} />}
-    {rows.length > 5 && <button type="button" className="lv-link lv-workspace-show-tasks" aria-expanded={showAll} onClick={() => setShowAll(!showAll)}>
-      {showAll ? '收起任务列表' : '显示其余 ' + (rows.length - 5) + ' 项'}
-    </button>}
-  </Panel>;
+    </button>)];
+  function list(items: React.ReactNode[], section: NonNullable<typeof expanded>) {
+    const open = expanded === section;
+    return <><div className="lv-list">{open ? items : items.slice(0, 5)}</div>
+      {items.length > 5 && <button type="button" className="lv-link lv-workspace-show-tasks" aria-expanded={open}
+        onClick={() => setExpanded(open ? undefined : section)}>{open ? '收起' : '显示其余 ' + (items.length - 5) + ' 项'}</button>}</>;
+  }
+  return <>
+    {pending.length ? <Panel title={<>需要你处理 <span className="lv-count">{pending.length}</span></>} className="lv-focus-attention">{list(pending, 'attention')}</Panel>
+      : <p className="lv-focus-clear"><span aria-hidden="true" /> 暂时没有需要你处理的事项</p>}
+    <section className="lv-focus-section">
+      <div className="lv-focus-heading"><h2>后台推进中</h2><button type="button" className="lv-link" onClick={() => go('tasks')}>全部任务 ›</button></div>
+      <Panel className="lv-focus-running">{active.length ? list(rows(active), 'running') : <Empty title="现在没有进行中的任务" />}</Panel>
+    </section>
+  </>;
 }
 
 export function Overview() {
   const { data, go } = useWorkspace();
-  return <div className="lv-workspace-grid">
-    <div className="lv-stack">
-      <WorkspaceTasks />
-      <WorkerTeam />
+  return <div className="lv-focus">
+    <WorkspaceTasks />
+    <div className="lv-focus-shortcuts">
+      {summaryEnabled() && <button type="button" className="lv-link" onClick={() => go('board')}>打开个人看板 ›</button>}
+      <WorkspaceMemoryPanel compact />
+      <button type="button" className="lv-link" onClick={() => go('settings', { view: 'automation' })}>
+        {data.paused ? '后台已暂停' : modeName[data.mode]}{data.mode !== 'off' && data.automation.workFrequency && ' · 工作频率 ' + frequencyNames[data.automation.workFrequency]} ›
+      </button>
+      <button type="button" className="lv-link" onClick={() => go('delegations')}>持续委托 ›</button>
+      {data.workspace?.historyAvailable && data.workspace.group && <GroupHistoryButton />}
     </div>
-    <div className="lv-stack">
-      <Panel title="最近消息" className="lv-workspace-messages" aside={
-        <button type="button" className="lv-link" onClick={() => go('inbox')}>全部消息 <span aria-hidden="true">→</span></button>}>
+    <details className="lv-focus-messages">
+      <summary>最近消息</summary>
+      <Panel className="lv-workspace-messages">
         {data.events.length ? <div className="lv-events">{data.events.slice(0, 3).map(event => <EventRow key={event.id} event={event} compact />)}</div>
           : <Empty title="还没有收到消息" />}
-        {data.workspace?.historyAvailable && data.workspace.group && <footer><GroupHistoryButton /></footer>}
+        <button type="button" className="lv-link" onClick={() => go('inbox')}>全部消息 ›</button>
       </Panel>
-      <div className="lv-workspace-tools">
-        <section className="lv-workspace-tool">
-          <div><h2>自主处理</h2><p className="lv-fine">{data.paused ? '后台已暂停' : modeName[data.mode]} · {data.rules.filter(rule => rule.enabled).length} 条规则已启用</p></div>
-          <button type="button" className="lv-link" onClick={() => go('settings', { view: 'automation' })}>查看设置 <span aria-hidden="true">→</span></button>
-        </section>
-        <WorkspaceMemoryPanel />
-      </div>
-    </div>
+    </details>
   </div>;
 }
 
 const taskFilters: Record<TaskView, string> = { all: '全部', active: '进行中', attention: '需要处理', done: '已完成' };
+function inTaskView(task: LoomTaskRow, view: TaskView) {
+  if (view === 'all') return true;
+  if (view === 'attention') return needsYou(task);
+  if (view === 'done') return task.completed || task.status === 'ended';
+  return task.status === 'open' && !task.completed && !task.deadlinePending && !needsYou(task);
+}
 
-type ListProps = { spaces: PageSpace[]; delegation: string | null; clearDelegation: () => void };
+type ListProps = { spaces: PageSpace[]; delegation: string | null; clearDelegation: () => void; more?: { loading: boolean; load(): void } };
+function MoreRecords({ more }: Pick<ListProps, 'more'>) {
+  return more ? <div className="lv-actions"><button type="button" className="lv-btn" disabled={more.loading}
+    onClick={more.load}>加载更多记录</button></div> : null;
+}
 function DelegationFilter({ spaces, delegation, clearDelegation }: ListProps) {
   const rule = spaces[0]?.workspace.data.delegations.find(d => d.id === delegation);
   return delegation ? <p className="lv-filter">来自委托：{rule?.title ?? '当前委托'} <button type="button" className="lv-link" onClick={clearDelegation}>显示全部</button></p> : null;
@@ -147,74 +172,203 @@ function DelegationFilter({ spaces, delegation, clearDelegation }: ListProps) {
 
 export function Tasks({ view = 'all', summary = [], openSummary, ...list }: ListProps & { view?: TaskView; summary?: LoomTask[]; openSummary?(id: string): void }) {
   const [filter, setFilter] = useState<TaskView>(view), [query, setQuery] = useState('');
-  const search = query.trim().toLowerCase();
+  const searchInput = useRef<HTMLInputElement>(null);
+  const keyword = query.trim();
+  const search = keyword.toLowerCase();
   const tasks = [...list.spaces.flatMap(space => space.workspace.data.tasks.map(task => ({
     task, key:space.key + '/' + task.id, label:space.label, paused:space.workspace.data.paused, open:() => space.workspace.openTask(task.id),
   }))), ...summary.map(task => ({ task,key:task.id,label:task.summaryRun!.groups.map(group => group.name).join('、'),
     paused:false,open:() => openSummary?.(task.summaryRun!.id) }))]
     .filter(({task}) => !list.delegation || task.ruleIds.includes(list.delegation))
     .filter(({task, label}) => (task.title + ' ' + task.description + ' ' + (label ?? '')).toLowerCase().includes(search))
-    .filter(({task}) => filter === 'all' || (filter === 'active' && task.status === 'open' && !task.completed && !task.deadlinePending && !needsYou(task)) || (filter === 'attention' && needsYou(task)) || (filter === 'done' && (task.completed || task.status === 'ended')))
     .sort((a,b) => b.task.updatedAt - a.task.updatedAt);
-  return <Panel>
+  const current = tasks.filter(({task}) => inTaskView(task,filter));
+  return <section className="lv-record-view">
     <div className="lv-toolbar">
-      <div className="lv-seg" role="tablist">{(Object.keys(taskFilters) as TaskView[]).map(key =>
-        <button type="button" role="tab" key={key} aria-selected={filter === key} onClick={() => setFilter(key)}>{taskFilters[key]}</button>)}</div>
-      <input className="lv-input lv-search" type="search" aria-label="搜索任务" placeholder="搜索任务或群名" value={query} onChange={event => setQuery(event.target.value)} />
+      <div className="lv-seg" role="tablist" aria-label="任务状态">{(Object.keys(taskFilters) as TaskView[]).map(key =>
+        <button type="button" role="tab" key={key} aria-selected={filter === key} onClick={() => setFilter(key)}>{taskFilters[key]}
+          <small>{tasks.filter(({task}) => inTaskView(task,key)).length}</small></button>)}</div>
+      <input ref={searchInput} className="lv-input lv-search" type="search" aria-label="搜索任务" placeholder="搜索任务或群名" value={query} onChange={event => setQuery(event.target.value)} />
     </div>
     <DelegationFilter {...list} />
-    {tasks.length ? <div className="lv-list">{tasks.map(({task,key,label,paused,open}) =>
-      <TaskRow key={key} task={task} origin={label} paused={paused} open={open} />)}</div> : <Empty title="没有符合条件的任务" />}
-  </Panel>;
+    <Panel className="lv-list-surface">{current.length ? <div className="lv-list">{current.map(({task,key,label,paused,open}) =>
+      <TaskRow key={key} task={task} origin={label} paused={paused} open={open} />)}</div> :
+      <Empty title="没有符合条件的任务" action={keyword && <button type="button" className="lv-btn" onClick={() => {
+        setQuery('');
+        searchInput.current?.focus();
+      }}>清空搜索</button>}>
+        {keyword && <>搜索关键词「<bdi className="lv-task-search-keyword">{keyword}</bdi>」</>}
+      </Empty>}</Panel>
+    <MoreRecords more={list.more} />
+  </section>;
 }
 
-export function Library({ view = 'reports', ...list }: ListProps & { view?: LibraryView }) {
+function LibraryTabs<T extends string>({ label, tabs, active, panel, select }: {
+  label: string; tabs: { id: T; label: string; count?: number; disabled?: boolean }[]; active: T; panel: string; select(id: T): void;
+}) {
+  return <div className="lv-library-segments" role="tablist" aria-label={label} onKeyDown={event => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+    const available = tabs.filter(tab => !tab.disabled);
+    const current = available.findIndex(tab => tab.id === active);
+    const step = event.key === 'ArrowLeft' ? -1 : 1;
+    const next = available[event.key === 'Home' ? 0 : event.key === 'End' ? available.length - 1
+      : (current + step + available.length) % available.length];
+    if (!next) return;
+    event.preventDefault();
+    select(next.id);
+    document.getElementById(panel + '-' + next.id)?.focus();
+  }}>
+    {tabs.map(tab => <button key={tab.id} type="button" role="tab" id={panel + '-' + tab.id} aria-controls={panel}
+      aria-selected={active === tab.id} tabIndex={active === tab.id ? 0 : -1} disabled={tab.disabled} onClick={() => select(tab.id)}>
+      {tab.label}{tab.count !== undefined && <small>{tab.count}</small>}
+    </button>)}
+  </div>;
+}
+
+function LibraryRow({ title, version, origin, status, hash, at, pending, open, action }: {
+  title: string; version?: string; origin?: string; status?: string; hash?: string; at: string;
+  pending?: boolean; open?: () => void; action?: React.ReactNode;
+}) {
+  const content = <>
+    <span className={'lv-library-dot' + (pending ? ' is-pending' : '')} aria-hidden="true" />
+    <span className="lv-library-record">
+      <span className="lv-library-record-title"><span>{title}</span>{version && <Pill>{version}</Pill>}</span>
+      <span className="lv-library-record-meta">
+        <Origin name={origin} />{status && <span>{status}</span>}{hash && <code>#{hash.slice(0, 8)}</code>}
+      </span>
+    </span>
+    <span className="lv-library-record-end">
+      <time dateTime={at}>{when(at)}</time>{open && <Icon name="chevron" size={14} />}
+    </span>
+  </>;
+  return open
+    ? <button type="button" className="lv-row lv-library-row" onClick={open}>{content}</button>
+    : <div className="lv-row lv-library-row is-static">{content}{action}</div>;
+}
+
+type MemoryScope = 'workspace' | 'personal';
+
+type SourceState = { checkedAt: number; rows: LoomCatalogSource[]; failed?: boolean };
+function CatalogSources({ space, save }: { space: PageSpace; save: React.Dispatch<React.SetStateAction<Record<string, SourceState>>> }) {
+  const { key, checkedAt, workspace: { request } } = space;
+  useEffect(() => {
+    if (!request || checkedAt === undefined) return;
+    const controller = new AbortController();
+    const update = (rows: LoomCatalogSource[], failed = false) => {
+      if (!controller.signal.aborted) save(previous => ({ ...previous, [key]: { checkedAt, rows, failed } }));
+    };
+    void readPage<LoomCatalogSource[]>(request, '/catalog/sources', controller.signal).then(rows => update(rows), () => update([], true));
+    return () => controller.abort();
+  }, [key, request, checkedAt, save]);
+  useEffect(() => () => save(previous => {
+    const next = { ...previous }; delete next[key]; return next;
+  }), [key, save]);
+  return null;
+}
+
+export function Library({ view = 'reports', workspaceKey, renderMemoryExample, ...list }: ListProps & {
+  view?: LibraryView; workspaceKey: string; renderMemoryExample?: (scope: MemoryScope, query: string) => React.ReactNode;
+}) {
   const [tab, setTab] = useState<LibraryView>(view), [query, setQuery] = useState('');
-  const matches = (text: string, space: PageSpace) => (text + ' ' + (space.label ?? '')).toLowerCase().includes(query.trim().toLowerCase());
+  const [memoryScope, setMemoryScope] = useState<MemoryScope>('workspace');
+  const [sourceKey, setSourceKey] = useState<string>();
+  const [groupSources, setGroupSources] = useState<Record<string, SourceState>>({});
+  const panelId = useId(), memoryId = useId();
+  const search = query.trim().toLowerCase();
+  const matches = (text: string, space: PageSpace) => (text + ' ' + (space.label ?? '')).toLowerCase().includes(search);
+  const activeSpace = list.spaces.find(space => space.key === workspaceKey || space.key === 'current');
+  const workspaceAvailable = activeSpace?.workspace.data.workspace?.memoryAvailable === true;
+  const personalAvailable = !!renderMemoryExample || memoryEnabled();
+  const activeMemory = workspaceAvailable && (!personalAvailable || memoryScope === 'workspace') ? 'workspace' : 'personal';
   const reports = list.spaces.flatMap(space => {
-    const {tasks, artifacts} = space.workspace.data;
+    const { tasks, artifacts } = space.workspace.data;
     return artifacts.filter(a => a.kind === 'task' && (!list.delegation || tasks.some(t => t.id === a.subject && t.ruleIds.includes(list.delegation!))))
-      .map(report => ({space,report}));
-  }).sort((a,b)=>Date.parse(b.report.at)-Date.parse(a.report.at));
-  const drafts = list.spaces.flatMap(space => space.workspace.data.drafts.map(draft => ({space,draft})))
-    .sort((a,b)=>Date.parse(b.draft.at)-Date.parse(a.draft.at));
-  const sources = tab === 'sources' ? list.spaces.flatMap(space => {
-    const {events, artifacts} = space.workspace.data;
-    const linked = new Set(artifacts.flatMap(a => a.sources.map(s => s.triggerId)));
-    return events.filter(e => (e.inputKind === 'attachment' || linked.has(e.id)) && matches(e.text,space)).map(event => ({event,space}));
-  }).sort((a,b)=>Date.parse(b.event.at)-Date.parse(a.event.at)) : [];
-  const visibleReports = reports.filter(({report,space})=>matches(report.title,space));
-  const visibleDrafts = drafts.filter(({draft,space})=>matches(draft.title,space));
-  return <Panel>
-    <div className="lv-toolbar">
-      <div className="lv-seg" role="tablist">
-        <button type="button" role="tab" aria-selected={tab === 'sources'} onClick={() => setTab('sources')}>来源资料</button>
-        <button type="button" role="tab" aria-selected={tab === 'reports'} onClick={() => setTab('reports')}>交付物 {reports.length}</button>
-        <button type="button" role="tab" aria-selected={tab === 'drafts'} onClick={() => setTab('drafts')}>草稿 {drafts.length}</button>
-        <button type="button" role="tab" aria-selected={tab === 'memory'} onClick={() => setTab('memory')}>个人记忆</button>
-      </div>{tab !== 'memory' && <input type="search" className="lv-input lv-search" aria-label="搜索资料库" placeholder="搜索资料或群名" value={query} onChange={e => setQuery(e.target.value)} />}
+      .map(report => ({ space, report }));
+  }).sort((a, b) => Date.parse(b.report.at) - Date.parse(a.report.at));
+  const drafts = list.spaces.flatMap(space => space.workspace.data.drafts.map(draft => ({ space, draft, artifact: space.workspace.data.artifacts.find(a => a.subject === draft.id) })))
+    .sort((a, b) => Date.parse(b.draft.at) - Date.parse(a.draft.at));
+  const legacySources = (data: LoomSnapshot) => {
+    const linked = new Map(data.artifacts.flatMap(a => a.sources.map(s => [s.triggerId, s.hash] as const)));
+    return data.events.filter(event => event.inputKind === 'attachment' || linked.has(event.id))
+      .map(event => ({ event, hash: linked.get(event.id) }));
+  };
+  const sourceSpaces = list.spaces.filter(space => space.checkedAt !== undefined);
+  const sources = list.spaces.flatMap(space => {
+    const data = space.workspace.data;
+    const group = groupSources[space.key];
+    const rows = 'events' in data ? legacySources(data) : group?.checkedAt === space.checkedAt ? group?.rows ?? [] : [];
+    return rows.map(row => ({ ...row, space, key: space.key + '/' + row.event.id }));
+  }).sort((a, b) => Date.parse(b.event.at) - Date.parse(a.event.at));
+  const sourcesPending = sourceSpaces.some(space => groupSources[space.key]?.checkedAt !== space.checkedAt);
+  const sourcesFailed = sourceSpaces.some(space => groupSources[space.key]?.checkedAt === space.checkedAt && groupSources[space.key]?.failed);
+  const visibleReports = search ? reports.filter(({ report, space }) => matches([report.title, report.filename].join(' '), space)) : reports;
+  const visibleDrafts = search ? drafts.filter(({ draft, artifact, space }) => matches([draft.title, artifact?.filename].join(' '), space)) : drafts;
+  const visibleSources = search ? sources.filter(({ event, space }) => matches(event.text + ' ' + eventHeading(event, space.workspace.data), space)) : sources;
+  const selectedSource = sources.find(source => source.key === sourceKey);
+  const tabs: { id: LibraryView; label: string; count?: number }[] = [
+    { id: 'reports', label: '交付物', count: reports.length }, { id: 'sources', label: '来源原件', count: !sourceSpaces.length || (tab === 'sources' && !sourcesPending) ? sources.length : undefined },
+    { id: 'drafts', label: '草稿', count: drafts.length }, { id: 'memory', label: '记忆' },
+  ];
+  return <section className="lv-record-view lv-library">
+    {tab === 'sources' && sourceSpaces.map(space => <CatalogSources key={space.key} space={space} save={setGroupSources} />)}
+    <div className="lv-library-toolbar">
+      <LibraryTabs<LibraryView> label="资料类型" tabs={tabs} active={tab} panel={panelId} select={setTab} />
+      <label className="lv-library-search"><Icon name="search" size={15} />
+        <input type="search" aria-label="搜索资料库" placeholder={tab === 'memory' ? '搜索记忆…' : tab === 'sources' ? '搜索来源或群名…' : '搜索文件名或群名…'}
+          value={query} onChange={event => setQuery(event.target.value)} />
+      </label>
     </div>
     {tab === 'reports' && <DelegationFilter {...list} />}
-    {tab === 'sources' && (sources.length ? <div className="lv-events">{sources.map(({event,space}) =>
-      <WorkspaceContext.Provider key={space.key+'/'+event.id} value={space.workspace}><EventRow event={event} origin={space.label} /></WorkspaceContext.Provider>)}</div> : <Empty title="没有符合条件的来源资料" />)}
-    {tab === 'memory' && (memoryEnabled() ? <PersonalMemoryPanel /> : <Empty title="个人记忆待接入">此入口预留给本人长期记忆。</Empty>)}
-    {tab === 'reports' && (visibleReports.length ? <div className="lv-list">{visibleReports.map(({report,space}) =>
-      <button type="button" key={space.key+'/'+report.subject} className="lv-row" onClick={() => space.workspace.openDoc(report.subject)}>
-        <span className="lv-row-main"><strong>{report.title}</strong><Origin name={space.label} /><span>v{report.version} · {report.author === 'human' ? '本人编辑' : '助手生成'}{report.filename ? ' · '+report.filename : ''}</span></span>
-        <time>{when(report.at)}</time>
-      </button>)}</div> : <Empty title={query ? '没有符合条件的报告' : '还没有报告'} />)}
-    {tab === 'drafts' && (visibleDrafts.length ? <div className="lv-list">{visibleDrafts.map(({draft,space}) => {
-      const {data, locked, run, openDoc, request = api} = space.workspace;
-      const ready = data.artifacts.some(a => a.subject === draft.id);
-      const discard = () => run(async () => (await request<{message:string}>(`/drafts/${enc(draft.id)}`, 'POST', {action:'discard'})).message);
-      return <div className="lv-row is-static" key={space.key+'/'+draft.id}>
-        <span className="lv-row-main"><strong>{draft.title}</strong><Origin name={space.label} /><span>{draftName[draft.status] ?? draft.status}</span></span>
-        {ready ? <button type="button" className="lv-btn" onClick={() => openDoc(draft.id)}>查看</button>
-          : <button type="button" className="lv-btn" disabled={locked} onClick={() => void discard()}>{['queued','running'].includes(draft.status) ? '取消起草' : '忽略'}</button>}
-        <time>{when(draft.at)}</time>
-      </div>;
-    })}</div> : <Empty title="没有符合条件的草稿" />)}
-  </Panel>;
+    <div role="tabpanel" id={panelId} aria-labelledby={panelId + '-' + tab} className="lv-library-pane">
+      {tab === 'memory' ? <>
+        <div className="lv-library-toolbar lv-library-memory-toolbar">
+          <LibraryTabs<MemoryScope> label="记忆范围" tabs={[
+            { id: 'workspace', label: '群工作空间记忆', disabled: !workspaceAvailable },
+            { id: 'personal', label: '个人私有记忆', disabled: !personalAvailable },
+          ]} active={activeMemory} panel={memoryId} select={setMemoryScope} />
+          <span className="lv-library-context">{activeMemory === 'workspace' ? activeSpace?.label : personalAvailable ? '仅本人可见' : ''}</span>
+        </div>
+        <div role="tabpanel" id={memoryId} aria-labelledby={memoryId + '-' + activeMemory}>
+          {renderMemoryExample ? renderMemoryExample(activeMemory, search) : activeMemory === 'workspace' && activeSpace ? <RecordWorkspaceContext.Provider key={activeSpace.key} value={{ ...activeSpace.workspace, data: { workspace: activeSpace.workspace.data.workspace, paused: activeSpace.workspace.data.paused } }}>
+            <WorkspaceMemories query={query} />
+          </RecordWorkspaceContext.Provider> : personalAvailable ? <PersonalMemoryPanel query={query} /> : <Panel className="lv-list-surface"><Empty title="当前工作空间暂无可用记忆" /></Panel>}
+        </div>
+      </> : <Panel className="lv-list-surface">
+        {tab === 'sources' && sourcesPending && <p role="status">正在读取来源原件…</p>}
+        {tab === 'sources' && sourcesFailed && <Alert tone="error">部分来源原件暂时无法读取。</Alert>}
+        {tab === 'sources' && (visibleSources.length ? <div className="lv-list">{visibleSources.map(({ event, space, key, hash }) =>
+          <LibraryRow key={key} title={event.text.trim().split('\n', 1)[0] || '飞书消息'} version="原件" origin={space.label}
+            status={hash ? '已被引用' : event.inputKind === 'attachment' ? '附件' : undefined} hash={hash} at={event.at} open={() => setSourceKey(key)} />
+        )}</div> : !sourcesPending && <Empty title={search ? '没有符合条件的来源原件' : '还没有来源原件'} />)}
+        {tab === 'reports' && (visibleReports.length ? <div className="lv-list">{visibleReports.map(({ report, space }) => {
+          const receipt = space.workspace.data.resultDeliveries.find(row => row.ticketId === report.subject && row.version === report.version);
+          const title = report.filename && !/^result\.(txt|md|docx)$/i.test(report.filename) ? report.filename : report.title;
+          return <LibraryRow key={space.key + '/' + report.subject} title={title} version={`v${report.version}`}
+            origin={space.label} status={receipt ? deliveryStatus(receipt.status) : report.author === 'human' ? '本人编辑' : '助手生成'}
+            pending={receipt && ['queued', 'sending', 'unknown', 'blocked'].includes(receipt.status)}
+            hash={report.hash} at={report.at} open={() => space.workspace.openDoc(report.subject)} />;
+        })}</div> : <Empty title={search ? '没有符合条件的交付物' : '还没有交付物'} />)}
+        {tab === 'drafts' && (visibleDrafts.length ? <div className="lv-list">{visibleDrafts.map(({ draft, artifact, space }) => {
+          const { locked, run, openDoc, request = api } = space.workspace;
+          const running = ['queued', 'running'].includes(draft.status);
+          const discard = () => run(async () => (await request<{ message: string }>(`/drafts/${enc(draft.id)}`, 'POST', { action: 'discard' })).message);
+          return <LibraryRow key={space.key + '/' + draft.id} title={draft.title} version={artifact ? `v${artifact.version}` : '草稿'}
+            origin={space.label} status={draftName[draft.status] ?? draft.status} pending={running || draft.status === 'ready'}
+            hash={artifact?.hash} at={draft.at} open={artifact ? () => openDoc(draft.id) : undefined}
+            action={!artifact && <button type="button" className="lv-btn" disabled={locked} onClick={() => void discard()}>{running ? '取消起草' : '忽略'}</button>} />;
+        })}</div> : <Empty title={search ? '没有符合条件的草稿' : '还没有草稿'} />)}
+      </Panel>}
+    </div>
+    {(tab === 'reports' || tab === 'drafts') && <MoreRecords more={list.more} />}
+    {tab === 'sources' && selectedSource && (
+      <Sheet className="lv-library-sheet" title="来源原件" eyebrow={selectedSource.space.label} onClose={() => setSourceKey(undefined)}>
+        <EventContent event={selectedSource.event} workspace={{ ...selectedSource.space.workspace, openTask: id => {
+          setSourceKey(undefined); selectedSource.space.workspace.openTask(id);
+        } }} />
+        {selectedSource.hash && <Facts items={[[ '内容校验', <code>sha256:{selectedSource.hash}</code> ]]} />}
+      </Sheet>
+    )}
+  </section>;
 }
 
 export function Inbox({ view }: { view?: 'history' } = {}) {
@@ -241,7 +395,7 @@ export function Inbox({ view }: { view?: 'history' } = {}) {
   </Panel>;
 }
 
-const settingsSections = ['通用', '自主处理', '运行模式', '机器人与连接', '产物交付', '监听与服务'] as const;
+const settingsSections = ['通用', '自主处理', personalAgentSettingsTitle, '运行模式', '机器人与连接', '产物交付', '监听与服务', '关于'] as const;
 type SettingsSection = typeof settingsSections[number];
 
 const recordingStatus: Record<string, string> = {
@@ -249,9 +403,23 @@ const recordingStatus: Record<string, string> = {
   ready: '转写完成', cancelled: '已取消', failed: '处理受阻', revoked: '来源不可用', ignored: '非录音文件',
 };
 
-export function Settings({ initialAutomation = false }: { initialAutomation?: boolean }) {
+export function Settings({ initialAutomation = false, initialAbout = false, scope = { installation: 'shared' } }:
+  { initialAutomation?: boolean; initialAbout?: boolean; scope?: ApiScope }) {
   const { data, locked, run, refresh, go, openTask } = useWorkspace();
-  const [section, setSection] = useState<SettingsSection>(initialAutomation ? '自主处理' : '通用');
+  const openAutomation = initialAutomation || data.automation.workFrequency !== undefined;
+  const workerAvailable = data.workspace?.codexWorkerAvailable === true;
+  const defaults = initialAbout ? '关于' : openAutomation ? '自主处理' : '通用';
+  const [selectedSection, setSelectedSection] = useState<SettingsSection>(
+    workerAvailable && isPersonalAgentSettingsHash(location.hash) ? personalAgentSettingsTitle : defaults,
+  );
+  const section = selectedSection === personalAgentSettingsTitle && !workerAvailable ? defaults : selectedSection;
+  const sections = settingsSections.filter(name => name !== personalAgentSettingsTitle || workerAvailable);
+  function setSection(name: SettingsSection) {
+    if (name === personalAgentSettingsTitle || isPersonalAgentSettingsHash(location.hash)) {
+      history.replaceState(history.state, '', name === personalAgentSettingsTitle ? personalAgentSettingsHash : '#settings');
+    }
+    setSelectedSection(name);
+  }
   const [mailbox, setMailbox] = useState('');
   const [workbench, setWorkbench] = useState<WorkbenchStatus | null>(null);
   useEffect(() => {
@@ -264,15 +432,16 @@ export function Settings({ initialAutomation = false }: { initialAutomation?: bo
   const group = data.workspace?.mode === 'group', c = data.connection;
   return <div className="lv-settings">
     <nav className="lv-settings-nav" aria-label="设置分类">
-      {settingsSections.map(name => <button key={name} type="button" aria-current={name === section ? 'page' : undefined}
+      {sections.map(name => <button key={name} type="button" aria-current={name === section ? 'page' : undefined}
         onClick={() => setSection(name)}>{name}</button>)}
     </nav>
     <label className="lv-settings-picker">设置分类
       <select className="lv-input" value={section} onChange={e => setSection(e.target.value as SettingsSection)}>
-        {settingsSections.map(name => <option key={name}>{name}</option>)}
+        {sections.map(name => <option key={name}>{name}</option>)}
       </select>
     </label>
     <section className="lv-settings-detail" aria-label={section}>
+      {section === '关于' && <ReleaseAbout />}
       {section === '通用' && <Panel title={section}>
         <Facts items={[[group ? '当前工作群' : '工作空间', group ? data.workspace?.group?.name || c.chats[0]?.name : '个人工作空间'],
           ['自主处理', <button key="policy" className="lv-link" onClick={() => setSection('自主处理')}>{modeName[data.mode]} · 调整</button>]]} />
@@ -281,7 +450,10 @@ export function Settings({ initialAutomation = false }: { initialAutomation?: bo
           <button className="lv-btn" onClick={() => go('codex')}>Codex 历史</button>
           <button className="lv-btn" onClick={() => go('sync')}>跨设备接续</button></div></div>}
       </Panel>}
-      {section === '自主处理' && <AutomationSettings />}
+      {section === '自主处理' && <AutomationSettings key={data.workspace?.group?.chatId} />}
+      {section === personalAgentSettingsTitle && (data.workspace?.codexWorkerCanManage === false
+        ? <Panel title={personalAgentSettingsTitle}><p>工作空间负责人可以连接本机 Agent，并启用本群任务派发。</p></Panel>
+        : <PersonalAgentSettings key={scope.installation + '/' + (scope.workspace ?? '')} scope={scope} />)}
       {section === '运行模式' && <WorkspaceMode key={data.workspace?.mode ?? 'personal'} />}
       {section === '机器人与连接' && <>
         <Panel title={section}>

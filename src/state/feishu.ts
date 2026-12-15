@@ -1,4 +1,6 @@
 import type { LiveContextResearch } from './live-context.ts'
+import { defaultWorkFrequency, type WorkFrequency } from '../work-frequency.ts'
+import { frequencyAt } from './work-frequency.ts'
 /** Feishu source adapter: one installation lease, committed cursors, bounded recovery and existing Trigger normalization. */
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -6,14 +8,23 @@ import { z } from 'zod'
 import type { FeishuBot } from '../deployment.ts'
 import { groupMaster } from '../group-mode.ts'
 import { feishuSettings } from '../sources/feishu.ts'
-import { feishuTrigger, HistoricalMessageSchema, historyEvent, HistoryPageSchema } from '../sources/feishu-trigger.ts'
+import { feishuTrigger, feishuTriggerId, HistoricalMessageSchema, historyEvent, HistoryPageSchema } from '../sources/feishu-trigger.ts'
 import type { ProductAccess } from './access.ts'
 import type { AsyncTaskRuntime } from './runtime.ts'
-import type { StateStore, StateScope, SessionLease } from './ports.ts'
+import type { StateStore, StateScope, SessionLease, StateTransaction } from './ports.ts'
 import { hash } from './hash.ts'
 import { StateConflict } from './ports.ts'
 import type { Trigger } from '../core/index.ts'
+import { namedGroupRequest } from './group-request.ts'
 import { FEISHU_INTAKE_WINDOW_MS, recordFeishuSignal } from './signals.ts'
+import type { TeamProjects } from './team-projects.ts'
+import type { TeamProjectKind } from '../app/team-project-types.ts'
+
+const projectCommandKinds: Record<string, TeamProjectKind> = {
+  项目进展: 'progress', 项目卡点: 'blocker', 项目决策: 'decision', 项目方案: 'proposal', 项目下一步: 'next',
+}
+const projectCommand = /^(?:@[^\r\n]{1,100}?[ \t]+)?(项目进展|项目卡点|项目决策|项目方案|项目下一步)[ \t]*「([^」\r\n]{1,60})」[ \t]*[：:\r\n]([\s\S]*)$/u
+const feishuType = z.object({ message_type: z.string().optional(), msg_type: z.string().optional() })
 
 export interface FeishuWire {
   verify?(signal: AbortSignal): Promise<void>
@@ -26,19 +37,22 @@ export interface FeishuWire {
 export interface FeishuSourceOptions {
   store: StateStore; scope: StateScope; access: ProductAccess; runtime: AsyncTaskRuntime; bot: FeishuBot; wire: FeishuWire
   command?(trigger: Trigger, lease: SessionLease): Promise<boolean>
+  denyRequest?(tx: StateTransaction, trigger: Trigger): Promise<void>
   recording?(trigger: Trigger, lease: SessionLease): Promise<boolean>
+  teamProjects?: TeamProjects
   health?(state: 'ready' | 'error' | 'paused' | 'starting', detail: string): void
   /** A shared broker holds the original installation lease; group subscriptions use their own scoped lease. */
   contextResearch?: LiveContextResearch
   leaseId?: string
 }
 interface ChatCursor { recoveredThrough: string; topics: string[]; threadRoots?: Record<string, string> }
-interface IntakeBatch { id: string; lastAt: string }
+interface IntakeBatch { id: string; lastAt: string; workFrequency?: WorkFrequency }
+interface FeishuSourceEvent { teamProject?: { actor: string; chatId: string } }
 /** Authenticates the configured bot installation and persists events before moving any recovery cursor. */
 export class DurableFeishuSource {
   private readonly owner = randomUUID()
   constructor(private options: FeishuSourceOptions) {}
-  private async batchThread(trigger: Trigger, lease: SessionLease): Promise<string | undefined> {
+  private async batchThread(trigger: Trigger, lease: SessionLease, groupFrequency?: WorkFrequency): Promise<string | undefined> {
     const chatId = typeof trigger.meta.chatId === 'string' ? trigger.meta.chatId : undefined
     if (!chatId || trigger.meta.direct === true || trigger.addressed || trigger.meta.rootId || trigger.meta.parentId || trigger.meta.threadId) return undefined
     const { store, scope } = this.options, id = `batch/${chatId}`
@@ -48,8 +62,10 @@ export class DurableFeishuSource {
       if (existing) return existingBatch
       const row = await tx.get<IntakeBatch>('source-state', id), previous = row?.value
       const elapsed = previous ? Date.parse(trigger.at) - Date.parse(previous.lastAt) : Infinity
-      const batchId = previous && elapsed >= 0 && elapsed <= FEISHU_INTAKE_WINDOW_MS ? previous.id : `feishu:batch:${chatId}:${trigger.id}`
-      await tx.put('source-state', id, { id: batchId, lastAt: trigger.at }, row?.revision ?? 0, { relation: 'source-batch', active: true, at: trigger.at })
+      const level = groupFrequency && await frequencyAt(tx, trigger.at, groupFrequency)
+      const sameLevel = !level || level === (previous?.workFrequency ?? defaultWorkFrequency)
+      const batchId = previous && sameLevel && elapsed >= 0 && elapsed <= FEISHU_INTAKE_WINDOW_MS ? previous.id : `feishu:batch:${chatId}:${trigger.id}`
+      await tx.put('source-state', id, { id: batchId, lastAt: trigger.at, ...(level && { workFrequency: level }) }, row?.revision ?? 0, { relation: 'source-batch', active: true, at: trigger.at })
       return batchId
     })
   }
@@ -57,19 +73,38 @@ export class DurableFeishuSource {
     const { store, scope, access, bot, runtime } = this.options
     const trigger = feishuTrigger(raw, bot.botId, bot.appId)
     if (!trigger || !trigger.human) return 'filtered'
-    const config = await store.transaction(scope, async tx => {
+    const sourceEventId = typeof trigger.meta.messageId === 'string' ? trigger.meta.messageId : undefined
+    const eventId = sourceEventId ? hash({ installationId: access.installationId, sourceEventId }) : undefined
+    const { config, previous } = await store.transaction(scope, async tx => {
       await tx.leases.assert(lease)
       const config = await access.configuration(tx)
       if (config.installation.appId !== bot.appId || config.installation.botId !== bot.botId) throw new StateConflict('Verified bot identity differs from installed mapping')
-      return { ...config, directGrant: await access.directGrant(tx) }
+      return {
+        config: { ...config, directGrant: await access.directGrant(tx) },
+        previous: { trigger: await tx.get<Trigger>('trigger', trigger.id), source: eventId ? await tx.get<FeishuSourceEvent>('source-event', eventId) : undefined },
+      }
     })
     const sourceScope = config.registry.scope({ source: trigger.source, meta: trigger.meta })
     if (!sourceScope.listened) return 'filtered'
     if (access.direct) {
       if (!config.directGrant?.enabled || trigger.at < config.directGrant.since || trigger.meta.direct !== true || trigger.meta.chatId !== access.direct.chatId || trigger.actor.id !== access.direct.actor) return 'filtered'
     }
-    if (Date.parse(trigger.at) < Math.max(Date.parse(config.group?.since ?? config.installation.since), Date.parse(config.installation.since))) return 'filtered'
     if (config.group) trigger.meta.loomSpace = config.group.spaceId
+    const projectEvent = previous.source?.value.teamProject
+    if (projectEvent) return projectEvent.actor === trigger.actor.id && projectEvent.chatId === trigger.meta.chatId ? 'duplicate' : 'filtered'
+    if (config.group && this.options.teamProjects && trigger.addressed === 'mention') {
+      const command = projectCommand.exec(trigger.text.trim())
+      if (command) {
+        const typed = feishuType.parse(raw), type = typed.message_type ?? typed.msg_type
+        const text = command[3]!.trim()
+        if (type && type !== 'text' || !text || text.length > 2000) return 'filtered'
+        const result = await this.options.teamProjects.stageFeishu(trigger, command[2]!.trim(),
+          { kind: projectCommandKinds[command[1]!]!, text }, lease)
+        if (result === 'stored') runtime.consumer.kick()
+        return result
+      }
+    }
+    if (Date.parse(trigger.at) < Math.max(Date.parse(config.group?.since ?? config.installation.since), Date.parse(config.installation.since))) return 'filtered'
     // Feishu's live event and history APIs use different root IDs for replies in a
     // topic. Persist the topic-id -> canonical root mapping so both paths address the
     // same Loom Thread and can resume an ended ticket.
@@ -93,22 +128,20 @@ export class DurableFeishuSource {
       trigger.meta = { ...trigger.meta, rootId: canonical }
       if (recovery) Object.defineProperty(trigger.meta, 'history', { value: true, enumerable: false })
       trigger.threads = trigger.threads.map(ref => ref.source === 'feishu' ? { ...ref, id: `${trigger.meta.chatId}:${canonical}` } : ref)
+    } else if (config.group && !trigger.meta.rootId && typeof trigger.meta.parentId === 'string') {
+      const parentId = trigger.meta.parentId
+      const parent = await store.transaction(scope, async tx => (await tx.get<Trigger>('trigger', feishuTriggerId(parentId)))?.value)
+      if (parent && parent.meta.chatId === trigger.meta.chatId && parent.meta.loomSpace === trigger.meta.loomSpace && parent.at <= trigger.at) {
+        const canonical = String(parent.meta.rootId ?? parent.meta.messageId)
+        trigger.meta.rootId = canonical
+        trigger.threads = [{ source: 'feishu', id: `${trigger.meta.chatId}:${canonical}` }]
+      }
     }
-    const batchThread = await this.batchThread(trigger, lease)
+    const batchThread = await this.batchThread(trigger, lease, config.group ? config.settings.eval.workFrequency ?? defaultWorkFrequency : undefined)
     if (batchThread) trigger.threads = [{ source: 'feishu', id: batchThread }, ...trigger.threads]
     // CLI live attachments use display markers; history uses JSON bodies.
     // Preserve the first committed representation only when BOTH identify exactly the same attachment
     // and every other normalized field is unchanged. Never relax the content/version guard.
-    const sourceEventId = typeof (trigger.meta as { messageId?: unknown }).messageId === 'string' ? String((trigger.meta as { messageId: string }).messageId) : undefined
-    const previous = await store.transaction(scope, async tx => {
-      await tx.leases.assert(lease)
-      const triggerRow = await tx.get<Trigger>('trigger', trigger.id)
-      // A previous process may have committed the source-event fence before
-      // its trigger transaction became visible. Recovery input can safely
-      // converge on that durable fence without re-running the task.
-      const sourceRow = sourceEventId ? await tx.get<{ parameterHash: string }>('source-event', hash({ installationId: access.installationId, sourceEventId })) : undefined
-      return { trigger: triggerRow, source: sourceRow }
-    })
     const priorTrigger = previous.trigger
     if (previous.source && isRecoveryTrigger(trigger)) return 'duplicate'
     const previousRepresentation = priorTrigger && representationKey(priorTrigger.value.text), currentRepresentation = representationKey(trigger.text)
@@ -143,7 +176,8 @@ export class DurableFeishuSource {
       await store.transaction(scope, async tx => { await tx.leases.assert(lease); await recordFeishuSignal(tx, trigger) })
       return 'stored'
     }
-    if (!owner && config.group && config.settings.eval.mode !== 'off' && !trigger.meta.messageType
+    const denied = !owner && config.group && this.options.denyRequest && namedGroupRequest(trigger, bot.name)
+    if (!owner && !denied && config.group && config.settings.eval.mode !== 'off' && !trigger.meta.messageType
       && trigger.text.trim() && sourceScope.observed) {
       // A workspace's active policy sponsors this candidate. Its original sender cannot issue a direct command or reach an existing Worker.
       const { addressed: _addressed, ...candidate } = trigger
@@ -155,10 +189,11 @@ export class DurableFeishuSource {
     }
     if (!owner) {
       // Group discussion is context, not authority to create or resume work.
-      return store.transaction(scope, async tx => {
+      const result = await store.transaction(scope, async tx => {
         await tx.leases.assert(lease)
         const current = await access.configuration(tx)
         if (current.group?.spaceId !== config.group?.spaceId || !current.registry.scope({ source: trigger.source, meta: trigger.meta }).listened) return 'filtered'
+        if (denied && current.group && groupMaster(current.group, trigger.actor.id)) return 'authorized'
         const prior = await tx.get<Trigger>('trigger', trigger.id)
         if (prior) {
           if (sourceHash(prior.value, prior.value.text) !== sourceHash(trigger, trigger.text)) throw new StateConflict(`Source message changed (${trigger.id})`)
@@ -166,10 +201,15 @@ export class DurableFeishuSource {
         }
         await tx.put('trigger', trigger.id, trigger, 0)
         await tx.put('disposition', trigger.id, { fanout: [], at: trigger.at, contextOnly: true }, 0)
+        if (denied) await this.options.denyRequest!(tx, trigger)
         await recordFeishuSignal(tx, trigger)
         await this.options.contextResearch?.record(tx, trigger)
         return 'stored'
       })
+      if (result !== 'authorized') {
+        if (denied && result === 'stored') runtime.consumer.kick()
+        return result
+      }
     }
     if (await this.options.command?.(trigger, lease)) {
       await store.transaction(scope, async tx => { await tx.leases.assert(lease); await recordFeishuSignal(tx, trigger) })

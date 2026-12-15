@@ -224,6 +224,23 @@ export interface GatewayLedgerValue {
 
 export interface GatewayLedgerRecord extends GatewayLedgerValue { revision: number }
 
+const resolvedRunnerReceipt = (status?: RemoteReceipt['status']) => !!status && ['succeeded', 'failed', 'cancelled'].includes(status)
+const gatewayRequestKey = (id: string) => `gateway/request/${id}`
+export async function runnerRequestSettled(tx: import('../state/ports.ts').StateTransaction, ticketId: string, requestId: string) {
+  const row = await tx.get<GatewayLedgerValue>('execution', gatewayRequestKey(requestId))
+  return row?.value.request.ticketId === ticketId && resolvedRunnerReceipt(row.value.receipt.status)
+}
+/** A stopped Agent is independent of the outcome of its previously dispatched Runner requests. */
+export async function hasUnresolvedRunnerRequests(tx: import('../state/ports.ts').StateTransaction, ticketId: string): Promise<boolean> {
+  let after: string | undefined
+  do {
+    const rows = await tx.scan<GatewayLedgerValue>('execution', { relation: 'gateway.request', after, limit: 200 })
+    if (rows.some(({ value }) => value.request?.ticketId === ticketId && !resolvedRunnerReceipt(value.receipt?.status))) return true
+    after = rows.length === 200 ? rows.at(-1)?.id : undefined
+  } while (after)
+  return false
+}
+
 export interface GatewayLedgerBackend {
   get(requestId: string): Promise<GatewayLedgerRecord | undefined>
   create(value: GatewayLedgerValue): Promise<boolean>
@@ -250,26 +267,26 @@ export class MemoryGatewayLedgerBackend implements GatewayLedgerBackend {
 /** Durable Loom state adapter. It uses the scoped execution family and CAS revisions. */
 export class StateGatewayLedgerBackend implements GatewayLedgerBackend {
   constructor(private readonly store: StateStore, private readonly scope: StateScope) {}
-  private key(requestId: string) { return `gateway/request/${requestId}` }
   async get(requestId: string) {
     return this.store.transaction(this.scope, async tx => {
-      const row = await tx.get<GatewayLedgerValue>('execution', this.key(requestId))
+      const row = await tx.get<GatewayLedgerValue>('execution', gatewayRequestKey(requestId))
       return row ? { ...structuredClone(row.value), revision: row.revision } : undefined
     })
   }
   async create(value: GatewayLedgerValue) {
     return this.store.transaction(this.scope, async tx => {
-      if (await tx.get('execution', this.key(value.request.requestId))) return false
-      await tx.put('execution', this.key(value.request.requestId), value, 0, { relation: 'gateway.request', active: !terminal(value.receipt) })
+      const key = gatewayRequestKey(value.request.requestId)
+      if (await tx.get('execution', key)) return false
+      await tx.put('execution', key, value, 0, { relation: 'gateway.request', active: !terminal(value.receipt) })
       return true
     })
   }
   async update(requestId: string, value: GatewayLedgerValue, expectedRevision: number) {
     await this.store.transaction(this.scope, async tx => {
-      const row = await tx.get<GatewayLedgerValue>('execution', this.key(requestId))
+      const key = gatewayRequestKey(requestId), row = await tx.get<GatewayLedgerValue>('execution', key)
       if (!row) throw new StateConflict('Gateway request is not durably registered')
       if (row.revision !== expectedRevision) throw new StateConflict('Gateway request revision changed')
-      await tx.put('execution', this.key(requestId), value, row.revision, { relation: 'gateway.request', active: !terminal(value.receipt) })
+      await tx.put('execution', key, value, row.revision, { relation: 'gateway.request', active: !terminal(value.receipt) })
     })
   }
   async all() {

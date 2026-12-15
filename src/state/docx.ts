@@ -33,26 +33,39 @@ function documentXml(bytes: Buffer) {
     if (start + compressed > offset || bytes.subarray(local + 30, local + 30 + localNameLength).toString('utf8') !== name) throw new Error('Invalid Word ZIP range')
     const raw = bytes.subarray(start, start + compressed), data = method === 0 ? raw : inflateRawSync(raw, { maxOutputLength: Math.max(1, length) })
     if (data.length !== length || crc32(data) !== expectedCrc) throw new Error('Word entry integrity check failed')
-    if (['[Content_Types].xml', '_rels/.rels', 'word/document.xml'].includes(name)) xml.set(name, data.toString('utf8'))
+    if (['[Content_Types].xml', '_rels/.rels', 'word/document.xml', 'word/_rels/document.xml.rels'].includes(name)) xml.set(name, data.toString('utf8'))
     cursor = next
   }
   if (cursor !== end || !xml.get('[Content_Types].xml')?.includes('wordprocessingml.document.main+xml')
     || !xml.get('_rels/.rels')?.includes('officeDocument') || !/<w:document\b/.test(xml.get('word/document.xml') ?? '')) throw new Error('ZIP is not a Word document')
-  return xml.get('word/document.xml')!
+  return { body: xml.get('word/document.xml')!, relationships: xml.get('word/_rels/document.xml.rels') ?? '' }
 }
 
-/** Extract body text without opening external links, images or relationships. */
-export function readDocxText(bytes: Buffer) {
-  const xml = documentXml(bytes)
-  if (/<!DOCTYPE|<!ENTITY/i.test(xml)) throw new Error('Invalid Word document XML')
-  const entities: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }
-  return [...xml.matchAll(/<w:p(?:\s[^>]*)?>[\s\S]*?<\/w:p>|<\/w:tr>/g)].map(([paragraph]) =>
-    [...paragraph.matchAll(/<w:t(?:\s[^>]*)?>([^<]*)<\/w:t>|<w:(?:tab|br)\b[^>]*\/>/g)].map(([tag, value]) => {
-      if (value === undefined) return tag.startsWith('<w:tab') ? '\t' : '\n'
-      return value.replace(/&(#x[\da-f]+|#\d+|amp|lt|gt|quot|apos);/gi, (_, entity: string) => {
-        if (!entity.startsWith('#')) return entities[entity] ?? ''
-        const code = entity.startsWith('#x') ? parseInt(entity.slice(2), 16) : Number(entity.slice(1))
-        return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : ''
-      })
-    }).join('')).join('\n')
+const entities: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }
+const decode = (xml: string) => xml.replace(/&(#x[\da-f]+|#\d+|amp|lt|gt|quot|apos);/gi, (_, entity: string) => {
+  if (!entity.startsWith('#')) return entities[entity] ?? ''
+  const code = entity.startsWith('#x') ? parseInt(entity.slice(2), 16) : Number(entity.slice(1))
+  return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : ''
+})
+const attribute = (tag: string, name: string) => decode(new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`).exec(tag)?.slice(1).find(value=>value!==undefined) ?? '')
+const paragraphText = (paragraph: string) =>
+  [...paragraph.matchAll(/<w:t(?:\s[^>]*)?>([^<]*)<\/w:t>|<w:(?:tab|br)\b[^>]*\/>/g)].map(([tag,value]) =>
+    value===undefined ? tag.startsWith('<w:tab') ? '\t' : '\n' : decode(value)).join('')
+
+/** Read body text and, on request, hyperlink targets referenced by the body. */
+export function readDocx(bytes: Buffer, includeLinks: boolean) {
+  const { body, relationships } = documentXml(bytes)
+  if (/<!DOCTYPE|<!ENTITY/i.test(body) || includeLinks && /<!DOCTYPE|<!ENTITY/i.test(relationships)) throw new Error('Invalid Word document XML')
+  const targets = new Map<string,string>()
+  if (includeLinks) for (const [tag] of relationships.matchAll(/<Relationship\s[^>]*>/g)) {
+    if (attribute(tag,'TargetMode')==='External' && attribute(tag,'Type').endsWith('/hyperlink'))
+      targets.set(attribute(tag,'Id'),attribute(tag,'Target'))
+  }
+  const paragraphs = [...body.matchAll(/<w:p(?:\s[^>]*)?>[\s\S]*?<\/w:p>|<\/w:tr>/g)].map(([value])=>value)
+  const links = targets.size ? paragraphs.flatMap(paragraph=>[...paragraph.matchAll(/(<w:hyperlink\s[^>]*>)([\s\S]*?)<\/w:hyperlink>/g)]
+    .flatMap(([,tag,content])=>{
+      const url = targets.get(attribute(tag!,'r:id'))
+      return url ? [{ url,label:paragraphText(content!) || paragraphText(paragraph) }] : []
+    })) : []
+  return { text: paragraphs.map(paragraphText).join('\n'), links }
 }

@@ -27,12 +27,15 @@ it('registers the writing plugin on a personal worker and retains its role after
   await expect(h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: '以下是为您准备的活动通知。' })).rejects.toThrow('正文')
   await expect(h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: '下午三点开会。\n经 loom_review_copy 自查，共八字。' })).rejects.toThrow('写作说明')
   await expect(h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: '周五开会。\n说明：正文只用了触发消息里的材料。' })).rejects.toThrow('写作说明')
+  await expect(h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: '请于周五前完成接口联调。\n正文只用了你给的事实，日期可以再补。' })).rejects.toThrow('写作说明')
+  await expect(h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: '请于周五前完成接口联调。\n（日期栏：如需要，可补充发文日期。）' })).rejects.toThrow('写作说明')
+  await expect(h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: '请于周五前完成接口联调。\n（材料中未提供发文单位，签发前需补齐。）' })).rejects.toThrow('写作说明')
   await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: '周五下午三点，我们在二楼会议室试用新版工作台。请带上电脑。' })
   const view = await h.api('GET', 'loom')
   expect(view.body.tasks).toEqual([expect.objectContaining({ id: ticket.id, completed: true, specialist: { id: 'writing', label: '文案写作', assigned: true } })])
 })
 it('flags repetitive prose and comparable lists without rejecting a detailed report', async () => {
-  const { sessionId } = await h.acceptedTicket(feishu('copy-structure', '写详细的试点工作总结，保留每项的负责人和截止日期。'))
+  const { sessionId } = await h.acceptedTicket(feishu('copy-structure', '请整理一份详细的试点工作总结，保留每项的负责人和截止日期。'))
   const paragraph = '试点已完成。' + '本批次的验证范围包括文档生成、版本回读与按任务控制的交付。'.repeat(7)
   const draft = [paragraph, paragraph, '- 文档：小周，截止：周三\n- 回读：小陈，截止：周四\n- 归档：小林，截止：周五'].join('\n\n')
   expect(await h.runTool(sessionId, 'loom_review_copy', { draft })).toMatchObject({
@@ -43,7 +46,8 @@ it('flags repetitive prose and comparable lists without rejecting a detailed rep
   expect(await h.runTool(sessionId, 'loom_review_copy', { draft: malformed })).toMatchObject({ hints: [expect.stringContaining('分隔行')] })
   await expect(h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: malformed })).rejects.toThrow('分隔行')
   expect(await h.runTool(sessionId, 'loom_review_copy', { draft: table })).toMatchObject({ hints: [], excess: null })
-  expect(await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: '试点已完成。\n\n' + paragraph + '\n\n' + table }))
+  const detailed = Array.from({ length: 8 }, (_, index) => `## 试点 ${index + 1}\n\n${paragraph}`).join('\n\n')
+  expect(await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: '试点已完成。\n\n' + detailed + '\n\n' + table }))
     .toMatchObject({ reported: true })
 })
 it('serves the real owner snapshot and report without creating work or disclosing configuration paths', async () => {
